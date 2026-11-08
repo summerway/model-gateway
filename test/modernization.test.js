@@ -133,7 +133,18 @@ test('Codex imagegen ids: stable for legacy rows, unique for same-ms lines, fork
  assert.notEqual(c.events[1].id,a.events[0].id);
  // 祖先链不可解析的继承历史：跳过不猜（镜像 token 路径）
  writeFileSync(join(dir,'d.jsonl'),[meta('d1','nope','2026-11-01T09:00:00Z'),img('2026-11-01T07:00:01Z','ghost')].map(JSON.stringify).join('\n')+'\n');
- assert.equal(collectCodex({sessionDir:dir,state:c.state,now}).events.length,0);
+ const dRun=collectCodex({sessionDir:dir,state:c.state,now});assert.equal(dRun.events.length,0);
+ // 跨轮同毫秒：limit 截断把两行分到两轮，base 随 cursor 持久 → 仍不撞
+ const e=join(dir,'e.jsonl');
+ writeFileSync(e,[meta('p3',null,'2026-11-01T10:00:00Z'),img('2026-11-01T10:00:01Z','r1'),img('2026-11-01T10:00:01Z','r2')].map(JSON.stringify).join('\n')+'\n');
+ const r1=collectCodex({sessionDir:dir,state:dRun.state,now,limit:1});assert.equal(r1.events.length,1);
+ const r2=collectCodex({sessionDir:dir,state:r1.state,now});assert.equal(r2.events.length,1);
+ assert.notEqual(r1.events[0].id,r2.events[0].id);
+ // 无 id 会话：旧公式嵌入 ''，?? 链保持该语义（不落到 file，PARSER_VERSION 重读不产生新 id）
+ const f=join(dir,'f.jsonl');
+ writeFileSync(f,[{type:'session_meta',payload:{originator:'codex_exec',model_provider:'openai'}},img('2026-11-01T11:00:01Z','noid')].map(JSON.stringify).join('\n')+'\n');
+ const r3=collectCodex({sessionDir:dir,state:r2.state,now});assert.equal(r3.events.length,1);
+ assert.equal(r3.events[0].id,createHash('sha256').update(JSON.stringify(['','2026-11-01T11:00:01Z','imagegen',0])).digest('hex'));
 });
 test('Codex image_gen only counts official subscription sessions',t=>{
  const dir=temp(t),file=join(dir,'a.jsonl');

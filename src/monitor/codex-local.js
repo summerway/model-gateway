@@ -64,11 +64,13 @@ export function collectCodex({ sessionDir, state = {}, now = Date.now(), limit =
   }
   walk(sessionDir);
   for (const file of files.sort()) {
-    const seen = new Map(); // 本文件内 (scopeId|ts) 已入账张数：同毫秒并行调用行用行前偏移错开 id
     const stat = statSync(file), size = stat.size, identity = `${stat.dev}:${stat.ino}`;
     let cursor = next.files[file];
     if (!cursor || cursor.offset > size || (cursor.identity && cursor.identity !== identity)) cursor = next.files[file] = { offset:0 };
     cursor.identity = identity;
+    // (scopeId|ts) 已入账张数随 cursor 持久化：limit 截断/轮询边界把同毫秒并行行分到两轮时
+    // 偏移仍正确；cursor 重建（offset 重置/版本重读）时自然清零。仅 imagegen 行写入，通常为空。
+    const seen = new Map(Object.entries(cursor.seen ?? {}));
     const fd = openSync(file,'r');
     try {
       let position = cursor.offset, pending = Buffer.alloc(0), lineStart = position, oversized = false;
@@ -101,13 +103,13 @@ export function collectCodex({ sessionDir, state = {}, now = Date.now(), limit =
                 // fork 回放的继承调用归因到祖先 scope，id 与祖先原行相同 → 网关幂等去重；
                 // id 第 4 元 = 行前累计偏移 + 行内序号：单行常规场景为 0 + i，与旧公式一致（存量幂等），
                 // 同毫秒多行并行调用自动错开不碰撞。
-                const sid = scope?.id || cursor.session?.id || file;
+                const sid = scope?.id ?? cursor.session?.id ?? file;
                 const key = sid + '|' + event.timestamp, base = seen.get(key) ?? 0;
                 let pushed = 0;
                 for (; pushed < images && events.length < limit; pushed++) {
                   events.push({ id: digest(JSON.stringify([sid, event.timestamp, 'imagegen', base + pushed])), ts: event.timestamp, model: IMAGEGEN_MODEL, client: cursor.client ?? 'unknown', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
                 }
-                seen.set(key, base + pushed);
+                if (pushed > 0) { seen.set(key, base + pushed); cursor.seen = Object.fromEntries(seen); }
               }
             }
           }
