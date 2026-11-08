@@ -6,6 +6,27 @@ import { syncObserved } from './observed-push.js';
 export const CODEX_CLIENTS = { app:'codex-local-app',cli:'codex-local-cli',unknown:'codex-local-unknown' };
 export const isCodexClient = client => Object.values(CODEX_CLIENTS).includes(client);
 const digest = value => createHash('sha256').update(value).digest('hex');
+
+/** Codex 内置 image_gen 工具不暴露所用模型（openai/codex#43965），C2PA 实为 gpt-image 2.0 家族
+ *  （openai/codex#44369，2026-11-08 采证）。按内置工具默认 gpt-image-2 归档（models.dev 收录、
+ *  type=image 无 token 定价），与网关 imageGeneration.model 同名；上游升级后再改此常量。 */
+const IMAGEGEN_MODEL = 'gpt-image-2';
+/** 解析器版本：提取语义变更（如新增 imagegen 事件）时 +1，已消费文件从 0 重读一遍回填
+ *  （token 事件 eventId 幂等去重，不会重复计数）。 */
+const PARSER_VERSION = 2;
+/** 直接调用形态（老版本/桌面端）：name 形如 image_gen__imagegen / image_gen.imagegen / imagegen。 */
+const IMAGEGEN_TOOL_NAME = /^(?:image_gen(?:__|\.)?)?imagegen$/;
+/** exec 编排形态（codex ≥0.163）：JS 里每处 tools.image_gen__imagegen( 调用 = 1 次生图请求。 */
+const IMAGEGEN_EXEC_CALL = /tools\.image_gen__imagegen\s*\(/g;
+function imagegenCallCount(p) {
+  if (p?.type !== 'custom_tool_call') return 0;
+  const name = typeof p.name === 'string' ? p.name : '';
+  if (IMAGEGEN_TOOL_NAME.test(name)) return 1;
+  if ((name === 'exec' || name.endsWith('__exec')) && typeof p.input === 'string') {
+    return (p.input.match(IMAGEGEN_EXEC_CALL) || []).length;
+  }
+  return 0;
+}
 const fields = ['input_tokens','output_tokens','cached_input_tokens','cache_write_input_tokens'];
 const safe = n => Number.isSafeInteger(n) && n >= 0;
 function clientOf(meta) {
@@ -17,6 +38,8 @@ function clientOf(meta) {
 /** Parse only complete lines. The file cursor advances only after acknowledgement. */
 export function collectCodex({ sessionDir, state = {}, now = Date.now(), limit = 500 }) {
   const next = structuredClone(state); next.files ??= {}; next.sessions ??= {};
+  if (next.parserVersion !== PARSER_VERSION) next.files = {}; // 版本升级：从 0 重读回填历史会话
+  next.parserVersion = PARSER_VERSION;
   const events = [];
   const cutoff = now - 90 * 86400000; // 与 UsageLog 明细保留期一致
   const files = [];
@@ -56,6 +79,17 @@ export function collectCodex({ sessionDir, state = {}, now = Date.now(), limit =
             if (cursor.session.id) next.sessions[cursor.session.id] = cursor.session;
           }
           if (event.type === 'turn_context' && typeof p?.model === 'string') cursor.model = p.model;
+          // 内置 image_gen 生图：直连订阅后端、无 token_count，单独成事件（按张计价模型，用量记 0）
+          const images = event.type === 'response_item' ? imagegenCallCount(p) : 0;
+          if (images) {
+            const ts = Date.parse(event.timestamp);
+            if (cursor.provider === 'openai' && Number.isFinite(ts) && ts >= cutoff) {
+              // 超出 limit 的同线多次调用丢弃（现实中单线最多个位数次），保证批次 ≤ limit
+              for (let i = 0; i < images && events.length < limit; i++) {
+                events.push({ id: digest(JSON.stringify([cursor.session?.id ?? file, event.timestamp, 'imagegen', i])), ts: event.timestamp, model: IMAGEGEN_MODEL, client: cursor.client ?? 'unknown', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+              }
+            }
+          }
           if (event.type !== 'event_msg' || p?.type !== 'token_count' || !p.info?.total_token_usage) continue;
           const total = p.info.total_token_usage;
           if (!fields.every(k => safe(total[k] ?? 0))) continue;

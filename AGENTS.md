@@ -32,7 +32,7 @@
 - **模型名称以 models.dev 为准**：config 里声明的模型名（如 `imageGeneration.model`）启动时用 typeFor 校验（非 image 型/未收录 → `config_model_unknown` 事件）；用量记录里的 `pricingMissing` 只上报「models.dev 未收录」的真异常 —— 尖括号伪 id（`<synthetic>`，Claude Code 合成消息，isPseudoModelId）剔除，`typeFor==="image"`（按张计价无 token 价格）不算缺定价
 - **claude token 链不变式**：网关进程对 `.credentials.json` 只读（readClaudeCredentials），永不写回/刷新 —— OAuth 单次性 refresh 链由真 CLI（sidecar 执行器）轮换；窗口激活与 token 轮换共用 claim 通道（task: `activate` | `token-refresh`），门控在同一条单执行器状态机里
 - **served/observed 不重复计数**：observed 只导入官方订阅模型（Claude Code 只收 `claude-*`，Codex 只收官方订阅会话）；经过网关的流量（例如 Claude Code 以网关为 `ANTHROPIC_BASE_URL` 跑 GLM）只由 served 记一次。规则在 `src/monitor/store.js` 的 `observedAllowed` 统一执行（MG5）。observed 没有请求数、延迟和成功率，页面上显示「未提供」，不要用 served 的口径补齐
-- **observed 按 eventId 幂等取最大值**：同一事件再次到达只会把各计数抬到最大值（Claude Code 同一消息多行写入），日聚合补差值；采集端（NAS `claude-usage-sync`、Mac `scripts/mac-usage-sync.js`）共用 `src/monitor/claude-local.js` 解析，不要在采集端自建去重
+- **observed 按 eventId 幂等取最大值**：同一事件再次到达只会把各计数抬到最大值（Claude Code 同一消息多行写入），日聚合补差值；采集端（NAS `claude-usage-sync`、Mac `scripts/mac-usage-sync.js`）共用 `src/monitor/claude-local.js` 解析，不要在采集端自建去重。Codex 内置 image_gen 生图不产生 token_count，由 codex-local 解析器单独成事件（模型记 `gpt-image-2`、usage 全 0、仅 openai provider 会话）；解析语义变更须 bump `PARSER_VERSION` 触发一次性重读回填（eventId 幂等保证不重复计数）
 - **用量存储 = node:sqlite**（`src/monitor/store.js`）：`usage_records` 明细保留 90 天；`usage_daily` 日聚合长期保留，写明细与 upsert 聚合同一事务，明细清理不动聚合；cost 不落盘（查询时按定价计算）。不要绕过 `UsageLog` 直接写库
 - **codex-reset.com 预测纯展示**：`jobs/codex-reset-forecast.js` 低频拉取（默认 30min）+ 失败保旧标 stale，不参与路由/激活决策；卡片文案保持「预测/社区基线」口径并外链原站
 

@@ -97,6 +97,35 @@ test('Codex partial tail is retried and bounded batches never advance past unack
  const dir=temp(t),file=join(dir,'a.jsonl');session(file);const text=readFileSync(file,'utf8');writeFileSync(file,text.trimEnd());const a=collectCodex({sessionDir:dir,now,limit:1});assert.equal(a.events.length,1);
  const b=collectCodex({sessionDir:dir,state:a.state,now});assert.equal(b.events.length,0);writeFileSync(file,text);assert.equal(collectCodex({sessionDir:dir,state:b.state,now}).events.length,1);
 });
+test('Codex built-in image_gen calls become observed records; per-line occurrences capped by remaining limit',t=>{
+ const dir=temp(t),file=join(dir,'a.jsonl');
+ writeFileSync(file,[{type:'session_meta',payload:{id:'sess-img',originator:'codex_exec',model_provider:'openai'}},{type:'turn_context',payload:{model:'gpt-6-luna'}},
+  {timestamp:'2026-10-28T07:00:00Z',type:'response_item',payload:{type:'custom_tool_call',name:'exec',input:'const r=await tools.image_gen__imagegen({prompt:"a"});const r2=await tools.image_gen__imagegen({prompt:"b"});'}},
+  {timestamp:'2026-10-28T07:00:01Z',type:'response_item',payload:{type:'custom_tool_call',name:'image_gen__imagegen',input:'{"prompt":"c"}'}},
+  {timestamp:'2026-10-28T07:00:02Z',type:'response_item',payload:{type:'custom_tool_call',name:'exec',input:'await tools.exec_command({cmd:"ls"})'}},
+  {timestamp:'2026-10-28T07:00:03Z',type:'event_msg',payload:{type:'custom_tool_call',name:'exec',input:'await tools.image_gen__imagegen({prompt:"dup"})'}}]
+  .map(JSON.stringify).join('\n')+'\n');
+ const {events}=collectCodex({sessionDir:dir,now});
+ assert.equal(events.length,3); // exec×2 + 直调×1；event_msg 包装不重复计
+ assert.ok(events.every(e=>e.model==='gpt-image-2'&&e.client==='cli'&&e.usage.input===0&&e.usage.output===0));
+ assert.equal(new Set(events.map(e=>e.id)).size,3);
+ const rows=validateCodexBatch({events},now);const log=new UsageLog({now:()=>now});assert.equal(log.importSubscription(rows),3);assert.equal(log.importSubscription(validateCodexBatch({events},now)),0);
+ const capped=collectCodex({sessionDir:dir,now,limit:2});assert.equal(capped.events.length,2); // 批次不超 limit
+});
+test('Codex image_gen only counts official subscription sessions',t=>{
+ const dir=temp(t),file=join(dir,'a.jsonl');
+ writeFileSync(file,[{type:'session_meta',payload:{id:'sess-gw',originator:'codex_exec',model_provider:'model-gateway'}},{type:'turn_context',payload:{model:'gpt-6.1-sol'}},
+  {timestamp:'2026-10-28T07:00:00Z',type:'response_item',payload:{type:'custom_tool_call',name:'exec',input:'await tools.image_gen__imagegen({prompt:"x"})'}}]
+  .map(JSON.stringify).join('\n')+'\n');
+ assert.equal(collectCodex({sessionDir:dir,now}).events.length,0);
+});
+test('parser version bump re-reads consumed files once (backfill) and stays incremental afterwards',t=>{
+ const dir=temp(t),file=join(dir,'a.jsonl');session(file,'codex_exec',[event(10)]);
+ const first=collectCodex({sessionDir:dir,now});assert.equal(first.events.length,1);
+ const stale=structuredClone(first.state);delete stale.parserVersion; // 旧版本状态：cursor 已在 EOF
+ const backfill=collectCodex({sessionDir:dir,state:stale,now});assert.equal(backfill.events.length,1);assert.equal(backfill.events[0].id,first.events[0].id); // 同 id 幂等
+ assert.equal(collectCodex({sessionDir:dir,state:backfill.state,now}).events.length,0);
+});
 test('Codex sync failure preserves cursor; payload excludes session contents',async t=>{
  const dir=temp(t),stateFile=join(dir,'state.json');session(join(dir,'a.jsonl'));await assert.rejects(syncCodex({sessionDir:dir,stateFile,url:'https://example.com',key:'test-only',now,fetchFn:async()=>({ok:false,status:503})}),/503/);
  let body;await syncCodex({sessionDir:dir,stateFile,url:'https://example.com',key:'test-only',now,fetchFn:async(_u,o)=>{body=JSON.parse(o.body);return {ok:true,json:async()=>({accepted:body.events.length})};}});assert.equal(body.events.length,2);assert.deepEqual(Object.keys(body.events[0]).sort(),['client','id','model','ts','usage']);
