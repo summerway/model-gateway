@@ -11,9 +11,9 @@ const digest = value => createHash('sha256').update(value).digest('hex');
  *  （openai/codex#44369，2026-11-08 采证）。按内置工具默认 gpt-image-2 归档（models.dev 收录、
  *  type=image 无 token 定价），与网关 imageGeneration.model 同名；上游升级后再改此常量。 */
 const IMAGEGEN_MODEL = 'gpt-image-2';
-/** 解析器版本：提取语义变更（如新增 imagegen 事件）时 +1，已消费文件从 0 重读一遍回填
- *  （token 事件 eventId 幂等去重，不会重复计数）。 */
-const PARSER_VERSION = 2;
+/** 解析器版本：提取语义变更（如新增 imagegen 事件、id 公式调整）时 +1，已消费文件从 0 重读
+ *  一遍回填（eventId 幂等去重，不会重复计数；新公式与旧公式在无碰撞/无 fork 场景下产出相同 id）。 */
+const PARSER_VERSION = 3;
 /** 直接调用形态（老版本/桌面端）：name 形如 image_gen__imagegen / image_gen.imagegen / imagegen。 */
 const IMAGEGEN_TOOL_NAME = /^(?:image_gen(?:__|\.)?)?imagegen$/;
 /** exec 编排形态（codex ≥0.163）：JS 里每处 tools.image_gen__imagegen( 调用 = 1 次生图请求。 */
@@ -29,6 +29,17 @@ function imagegenCallCount(p) {
 }
 const fields = ['input_tokens','output_tokens','cached_input_tokens','cache_write_input_tokens'];
 const safe = n => Number.isSafeInteger(n) && n >= 0;
+/** ts <= scope.start 的事件属于祖先 scope（fork 回放的继承历史，保留原始 timestamp）。
+ *  返回 null = 祖先链不可解析（调用方跳过，不猜）；undefined = 无 session 信息（沿用空 id 语义）。 */
+function resolveScope(cursor, next, ts) {
+  let scope = cursor.session; const visited = new Set();
+  if (scope?.parent && !Number.isFinite(scope.start)) return null;
+  while (scope?.parent && Date.parse(ts) <= scope.start) {
+    if (visited.has(scope.parent)) return null;
+    visited.add(scope.parent); scope = next.sessions[scope.parent];
+  }
+  return cursor.session?.parent && !scope ? null : scope;
+}
 function clientOf(meta) {
   if (/desktop/i.test(meta.originator ?? '')) return 'app';
   if (/cli|codex_exec/i.test(meta.originator ?? '') || ['cli','exec'].includes(meta.source)) return 'cli';
@@ -53,6 +64,7 @@ export function collectCodex({ sessionDir, state = {}, now = Date.now(), limit =
   }
   walk(sessionDir);
   for (const file of files.sort()) {
+    const seen = new Map(); // 本文件内 (scopeId|ts) 已入账张数：同毫秒并行调用行用行前偏移错开 id
     const stat = statSync(file), size = stat.size, identity = `${stat.dev}:${stat.ino}`;
     let cursor = next.files[file];
     if (!cursor || cursor.offset > size || (cursor.identity && cursor.identity !== identity)) cursor = next.files[file] = { offset:0 };
@@ -84,9 +96,18 @@ export function collectCodex({ sessionDir, state = {}, now = Date.now(), limit =
           if (images) {
             const ts = Date.parse(event.timestamp);
             if (cursor.provider === 'openai' && Number.isFinite(ts) && ts >= cutoff) {
-              // 超出 limit 的同线多次调用丢弃（现实中单线最多个位数次），保证批次 ≤ limit
-              for (let i = 0; i < images && events.length < limit; i++) {
-                events.push({ id: digest(JSON.stringify([cursor.session?.id ?? file, event.timestamp, 'imagegen', i])), ts: event.timestamp, model: IMAGEGEN_MODEL, client: cursor.client ?? 'unknown', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+              const scope = resolveScope(cursor, next, event.timestamp);
+              if (scope !== null) {
+                // fork 回放的继承调用归因到祖先 scope，id 与祖先原行相同 → 网关幂等去重；
+                // id 第 4 元 = 行前累计偏移 + 行内序号：单行常规场景为 0 + i，与旧公式一致（存量幂等），
+                // 同毫秒多行并行调用自动错开不碰撞。
+                const sid = scope?.id || cursor.session?.id || file;
+                const key = sid + '|' + event.timestamp, base = seen.get(key) ?? 0;
+                let pushed = 0;
+                for (; pushed < images && events.length < limit; pushed++) {
+                  events.push({ id: digest(JSON.stringify([sid, event.timestamp, 'imagegen', base + pushed])), ts: event.timestamp, model: IMAGEGEN_MODEL, client: cursor.client ?? 'unknown', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+                }
+                seen.set(key, base + pushed);
               }
             }
           }
@@ -108,13 +129,8 @@ export function collectCodex({ sessionDir, state = {}, now = Date.now(), limit =
           if (cacheRead + cacheWrite > input || input + output === 0) continue;
           // Attribute inherited prefixes to their ancestor, new work to its own session.
           // Independent sessions may legitimately have identical counters and timestamps.
-          let scope = cursor.session; const visited = new Set();
-          if (scope?.parent && !Number.isFinite(scope.start)) continue;
-          while (scope?.parent && Date.parse(event.timestamp) <= scope.start) {
-            if (visited.has(scope.parent)) { scope = null; break; }
-            visited.add(scope.parent); scope = next.sessions[scope.parent];
-          }
-          if (cursor.session?.parent && !scope) continue; // Unresolvable inherited history is not guessed.
+          const scope = resolveScope(cursor, next, event.timestamp);
+          if (scope === null) continue; // Unresolvable inherited history is not guessed.
           const id = digest(JSON.stringify([scope?.id ?? '',event.timestamp,values]));
           events.push({ id,ts:event.timestamp,model:cursor.model,client:cursor.client ?? 'unknown',usage:{input:input-cacheRead-cacheWrite,output,cacheRead,cacheWrite} });
         }

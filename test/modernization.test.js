@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -111,6 +112,28 @@ test('Codex built-in image_gen calls become observed records; per-line occurrenc
  assert.equal(new Set(events.map(e=>e.id)).size,3);
  const rows=validateCodexBatch({events},now);const log=new UsageLog({now:()=>now});assert.equal(log.importSubscription(rows),3);assert.equal(log.importSubscription(validateCodexBatch({events},now)),0);
  const capped=collectCodex({sessionDir:dir,now,limit:2});assert.equal(capped.events.length,2); // 批次不超 limit
+});
+test('Codex imagegen ids: stable for legacy rows, unique for same-ms lines, fork replays dedupe to ancestor',t=>{
+ const dir=temp(t);
+ const meta=(id,parent,start)=>({type:'session_meta',payload:{id,forked_from_id:parent,timestamp:start,originator:'codex_exec',model_provider:'openai'}});
+ const img=(ts,prompt)=>({timestamp:ts,type:'response_item',payload:{type:'custom_tool_call',name:'image_gen__imagegen',input:JSON.stringify({prompt})}});
+ // 父会话 1 次生图：id 与旧公式（PARSER_VERSION 2）完全一致 → 存量幂等
+ writeFileSync(join(dir,'a.jsonl'),[meta('p1',null,'2026-11-01T07:00:00Z'),img('2026-11-01T07:00:01Z','a')].map(JSON.stringify).join('\n')+'\n');
+ const a=collectCodex({sessionDir:dir,now});assert.equal(a.events.length,1);
+ const legacy=createHash('sha256').update(JSON.stringify(['p1','2026-11-01T07:00:01Z','imagegen',0])).digest('hex');
+ assert.equal(a.events[0].id,legacy);
+ // 同毫秒两行并行调用：id 不碰撞（旧公式两行同 id，接收端丢一张）
+ writeFileSync(join(dir,'b.jsonl'),[meta('p2',null,'2026-11-01T08:00:00Z'),img('2026-11-01T08:00:00.500Z','b1'),img('2026-11-01T08:00:00.500Z','b2')].map(JSON.stringify).join('\n')+'\n');
+ const b=collectCodex({sessionDir:dir,state:a.state,now});assert.equal(b.events.length,2);
+ assert.notEqual(b.events[0].id,b.events[1].id);
+ // fork 回放：继承行（原 ts ≤ fork start）归因祖先，id 与父原行相同；fork 后新调用归自己
+ writeFileSync(join(dir,'c.jsonl'),[meta('c1','p1','2026-11-01T09:00:00Z'),img('2026-11-01T07:00:01Z','replayed'),img('2026-11-01T09:00:05Z','new')].map(JSON.stringify).join('\n')+'\n');
+ const c=collectCodex({sessionDir:dir,state:b.state,now});assert.equal(c.events.length,2);
+ assert.equal(c.events[0].id,a.events[0].id);assert.equal(c.events[0].ts,'2026-11-01T07:00:01Z');
+ assert.notEqual(c.events[1].id,a.events[0].id);
+ // 祖先链不可解析的继承历史：跳过不猜（镜像 token 路径）
+ writeFileSync(join(dir,'d.jsonl'),[meta('d1','nope','2026-11-01T09:00:00Z'),img('2026-11-01T07:00:01Z','ghost')].map(JSON.stringify).join('\n')+'\n');
+ assert.equal(collectCodex({sessionDir:dir,state:c.state,now}).events.length,0);
 });
 test('Codex image_gen only counts official subscription sessions',t=>{
  const dir=temp(t),file=join(dir,'a.jsonl');
