@@ -38,7 +38,7 @@ import { parseEmbeddingsRequest, embed } from './embeddings.js';
 import { CodexProviderError } from './providers/codex/index.js';
 import { SseUsageTap, extractUsage } from '../monitor/extract.js';
 import { buildChain, orderChainByQuota, recordQuotaTransitions, upstreamModel } from './chain.js';
-import { NOT_HANDLED, extractKey, readBody, sendJson } from '../http.js';
+import { NOT_HANDLED, extractKey, readBody, sendJson, MODEL_BODY_LIMIT_SOFT, countDataUrlImages } from '../http.js';
 import { servePage } from '../dashboard/serve.js';
 import { createOpsRoutes } from '../ops/internal-routes.js';
 import { createMonitorRoutes } from '../monitor/internal-routes.js';
@@ -143,6 +143,22 @@ export function createRequestHandler(deps) {
     ...(keyDevices.has(extractKey(req)) ? { device: keyDevices.get(extractKey(req)) } : {}),
     ...(client === 'shared' && req.headers['user-agent'] ? { ua: req.headers['user-agent'].slice(0, 120) } : {}),
   });
+  /** 模型入口读体：超过软阈值（MODEL_BODY_LIMIT_SOFT=48MB）记 body_near_limit 事件
+   *  （bytes + 粗估图片数 + 归因），多图会话膨胀趋势在事件流可见，赶在撞硬限前预警；
+   *  不影响请求本身。2026-11-08 PPT2 事故配套。 */
+  async function readModelBody(req, { uctx = null } = {}) {
+    const rawBody = await readBody(req);
+    if (rawBody.length > MODEL_BODY_LIMIT_SOFT) {
+      events.record('body_near_limit', {
+        path: uctx?.path ?? req.url,
+        bytes: rawBody.length,
+        dataUrlImages: countDataUrlImages(rawBody),
+        ...(uctx?.client ? { client: uctx.client } : {}),
+      });
+    }
+    return rawBody;
+  }
+
   function recordU(uctx, fields = {}) {
     if (!usageLog || !uctx || uctx.recorded || !uctx.model) return;
     uctx.recorded = true;
@@ -336,6 +352,9 @@ export function createRequestHandler(deps) {
       }
       const status = err instanceof UpstreamError && err.status ? err.status : 502;
       const kind = err instanceof UpstreamError ? err.kind : classifyFailure(err);
+      // 客户端错误（413 超限等）死在 body parse 之前，model 未知：给占位桶落账，
+      // 否则用量页永远看不到这类失败（2026-11-08 事故的静默盲区）。
+      if (!uctx?.model && err instanceof UpstreamError && err.kind === 'client_error') uctx.model = '(unparsed)';
       events.record('request_error', {
         path,
         model: err.model,
@@ -348,7 +367,9 @@ export function createRequestHandler(deps) {
       recordU(uctx, { ok: false, status, providerId: err.providerId ?? null });
       if (!res.headersSent) {
         sendJson(res, status, {
-          error: { message: err.message, type: err instanceof UpstreamError ? 'upstream_error' : 'gateway_error', code: err.code ?? kind },
+          // 客户端错误用标准 invalid_request_error（OpenAI/Anthropic 同名语义），
+          // 与上游故障区分；message 本身携带 request_too_large 等可识别关键字。
+          error: { message: err.message, type: err instanceof UpstreamError && err.kind === 'client_error' ? 'invalid_request_error' : (err instanceof UpstreamError ? 'upstream_error' : 'gateway_error'), code: err.code ?? kind },
         });
       } else {
         res.destroy();
@@ -363,7 +384,7 @@ export function createRequestHandler(deps) {
    * before the first byte is forwarded (after that, destroying is the only option).
    */
   async function handleProxy(req, res, { uctx = null }) {
-    const rawBody = await readBody(req);
+    const rawBody = await readModelBody(req, { uctx });
     let body;
     try {
       body = JSON.parse(rawBody.toString('utf8') || '{}');
@@ -521,7 +542,7 @@ export function createRequestHandler(deps) {
    * Messages↔Chat 格式转换已删除（2026-10-28 定位方案）：它只支持非流式，原生透传上线后无真实调用方。
    */
   async function handleMessages(req, res, { uctx = null } = {}) {
-    const rawBody = await readBody(req);
+    const rawBody = await readModelBody(req, { uctx });
     let body;
     try {
       body = JSON.parse(rawBody.toString('utf8') || '{}');
@@ -593,7 +614,7 @@ export function createRequestHandler(deps) {
 
   /** POST /v1/messages/count_tokens：仅原生链；不计用量（非生成请求）。 */
   async function handleCountTokens(req, res) {
-    const rawBody = await readBody(req);
+    const rawBody = await readModelBody(req);
     let body;
     try {
       body = JSON.parse(rawBody.toString('utf8') || '{}');
@@ -718,7 +739,7 @@ export function createRequestHandler(deps) {
 
   /** POST /v1/responses — responses API 形态（仅 codex；透传 provider 需另定端点语义）*/
   async function handleResponses(req, res, { uctx = null } = {}) {
-    const rawBody = await readBody(req);
+    const rawBody = await readModelBody(req, { uctx });
     let body;
     try {
       body = JSON.parse(rawBody.toString('utf8') || '{}');
@@ -840,7 +861,7 @@ export function createRequestHandler(deps) {
     if (!ig) {
       return sendJson(res, 404, { error: { message: 'image generation not configured (set imageGeneration: { provider, model } in config.yaml)' } });
     }
-    const rawBody = await readBody(req);
+    const rawBody = await readModelBody(req, { uctx });
     let body;
     try {
       body = JSON.parse(rawBody.toString('utf8') || '{}');
@@ -902,7 +923,7 @@ export function createRequestHandler(deps) {
     if (!em) {
       return sendJson(res, 404, { error: { message: 'embeddings not configured (set embeddings: { type: dashscope, ... } in config.yaml)' } });
     }
-    const rawBody = await readBody(req);
+    const rawBody = await readModelBody(req, { uctx });
     let body;
     try {
       body = JSON.parse(rawBody.toString('utf8') || '{}');
@@ -1069,6 +1090,10 @@ function isClientAbort(err, res = null) {
   // client_abort，误导排查）：转发层换出的 kind='timeout' UpstreamError，以及
   // controller.abort() 的原始 AbortError 错误形态，都不是客户端中断。
   if (err instanceof UpstreamError && err.kind === 'timeout') return false;
+  // 网关自身拒绝的客户端错误（如 readBody 超限 413）同样不是客户端中断：2026-11-08
+  // 事故里 req.destroy() 连带 res socket 被炸，排空机制下 socket 存活，但语义上仍须
+  // 显式排除，避免 res 兑底判据把 413 误记成 client_abort。
+  if (err instanceof UpstreamError && err.kind === 'client_error') return false;
   if (err?.name === 'AbortError' || err?.code === 'ABORT_ERR'
     || err?.cause?.name === 'AbortError' || err?.cause?.code === 'ABORT_ERR') return false;
   return err?.code === 'ERR_STREAM_DESTROYED'
