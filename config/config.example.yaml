@@ -65,6 +65,13 @@ gateway:
     enabled: true
     failureThreshold: 3
     cooldownSec: 120
+  # F7 转发侧图片字节预算（MiB，2026-11-08 PPT2 多图会话超限事故驱动）：请求体内
+  # inline 图片（data: URL）累计字节超过该值时，「已消费」历史图（该图之后已有
+  # assistant 应答）最老优先替换为占位文本，直到回到预算内；未消费图（当前回合
+  # 素材）一律保像素，无可淘汰时照常转发并记 image_budget_evict 事件。
+  # 对全部 chat 模型生效，不要求 visionRouting 声明；远程 http(s) URL 图不计入。
+  # 缺省 16；0 = 关闭。
+  imageByteBudgetMb: 16
 
 # provider 目录：fallback 按列表顺序
 providers:

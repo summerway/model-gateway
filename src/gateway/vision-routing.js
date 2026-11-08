@@ -11,6 +11,15 @@
 //   - visionRouting.uncertain = 'pixels'（默认，v1 行为不变）| 'consumed'
 //   - consumed：uncertain 态下按图判定消费——图后有 assistant 应答 = 已识别 → 占位；
 //     未消费图保像素并触发改写；全部已消费 → 只占位、模型不动。像素每轮只付一次。
+// v1.2（2026-11-08 F7，PPT2 多图会话 32MB 超限事故驱动）：转发侧图片字节预算。
+//   - gateway.imageByteBudgetMb（默认 16，0=关）：请求体内 inline data: URL 图片
+//     累计字节超预算时，「已消费」历史图（该图之后存在 assistant 应答）最老优先
+//     替换为占位文本，直到回到预算内。
+//   - 安全线：未消费图（当前回合素材，含 uncertain 工具循环中尚无 assistant 应答
+//     的图）一律保像素；远程 http(s) URL 图不计字节也不淘汰（字节不在请求体内）。
+//   - 可淘汰图耗尽仍超预算 → 照常转发 + 事件（模型必须看见当前工作素材）。
+//   - 与 applyVisionRouting 正交组合：先视觉路由（text-only 重定向），后字节预算；
+//     预算对全部模型生效，不要求 visionRouting 声明（视觉模型的满像素历史同样瘦身）。
 // 纯函数 + copy-on-write：未变的 message / content / body 保持原引用，不修改入参。
 
 export const HISTORY_IMAGE_PLACEHOLDER = '[历史图片，已在先前回复中分析]';
@@ -33,6 +42,17 @@ export function findVisionRouting(catalog, modelId) {
     if (rule && rule.strategy === 'reroute' && typeof rule.target === 'string' && rule.target) return rule;
   }
   return null;
+}
+
+/** 倒序扫一遍：位置 i 之后是否存在 assistant 消息。
+ *  v1.1 consumed 与 F7 字节预算共用同一实现：消费判定口径由构造保证一致。 */
+function scanAssistantAfter(messages) {
+  const assistantAfter = new Array(messages.length);
+  for (let i = messages.length - 1, saw = false; i >= 0; i--) {
+    assistantAfter[i] = saw;
+    if (messages[i]?.role === 'assistant') saw = true;
+  }
+  return assistantAfter;
 }
 
 /**
@@ -61,11 +81,7 @@ export function applyVisionRouting(openaiBody, catalog) {
   const consumedMode = uncertain && rule.uncertain === 'consumed';
 
   // 位置 i 之后是否存在 assistant 消息（consumed 模式的消费判定，倒序扫一遍）。
-  const assistantAfter = new Array(messages.length);
-  for (let i = messages.length - 1, saw = false; i >= 0; i--) {
-    assistantAfter[i] = saw;
-    if (messages[i]?.role === 'assistant') saw = true;
-  }
+  const assistantAfter = scanAssistantAfter(messages);
 
   // 占位区：确定态 = 历史区；consumed = 已消费区。
   const inPlaceholderZone = consumedMode
@@ -130,4 +146,85 @@ export function applyVisionRouting(openaiBody, catalog) {
     body: { ...openaiBody, messages: newMessages },
     routing: { action: 'placeholder', from, to: from, newImages: 0, placeholderCount, uncertain },
   };
+}
+
+/** data: URL 图片的请求体字节权重（= URL 字符串长度）。远程 http(s) URL 返回 0。 */
+function imageDataBytes(part) {
+  const url = part.type === 'image_url' ? part.image_url?.url : part.image_url;
+  return typeof url === 'string' && url.startsWith('data:') ? url.length : 0;
+}
+
+/**
+ * 对 OpenAI chat/completions 形态的请求体执行图片字节预算（v1.2，F7）。
+ * 返回 { body, budget }：
+ *   budget === null — 未超预算 / 预算关闭 / 无消息数组，body 原引用返回
+ *   budget = { evicted, keptImages, beforeBytes, afterBytes, budgetBytes }
+ *     evicted === 0 表示超预算但无可安全淘汰图（照常转发，调用方记事件）
+ * 淘汰只针对「已消费」图（图所在消息之后存在 assistant 应答，与 v1.1 consumed
+ * 同口径）：最老优先替换为 HISTORY_IMAGE_PLACEHOLDER 直到回到预算内；
+ * 未消费图与远程 URL 图一律不动。copy-on-write：未变的 message/content/body 原引用。
+ */
+export function enforceImageByteBudget(openaiBody, budgetBytes) {
+  if (!Number.isFinite(budgetBytes) || budgetBytes <= 0) return { body: openaiBody, budget: null };
+  const messages = openaiBody?.messages;
+  if (!Array.isArray(messages)) return { body: openaiBody, budget: null };
+
+  // 消费判定：与 v1.1 consumed 同口径（scanAssistantAfter，共享实现）。
+  const assistantAfter = scanAssistantAfter(messages);
+
+  // 计量：inline data: URL 图累计字节；收集已消费图（扫描序 = 最老优先）。
+  const consumedImages = []; // { msgIdx, partIdx, bytes }
+  let total = 0;
+  let imageCount = 0;
+  for (let i = 0; i < messages.length; i++) {
+    const content = messages[i]?.content;
+    if (!Array.isArray(content)) continue;
+    for (let j = 0; j < content.length; j++) {
+      if (!isImagePart(content[j])) continue;
+      imageCount++;
+      const bytes = imageDataBytes(content[j]);
+      if (bytes === 0) continue; // 远程 URL：字节不在请求体内，不计量也不淘汰
+      total += bytes;
+      if (assistantAfter[i]) consumedImages.push({ msgIdx: i, partIdx: j, bytes });
+    }
+  }
+  if (total <= budgetBytes) return { body: openaiBody, budget: null };
+
+  // 最老优先淘汰已消费图，直到回到预算内。
+  const partKey = (i, j) => `${i}:${j}`; // 字符串键：无数组长度假设，天然无碰撞
+  const evictedKeys = new Set();
+  let remaining = total;
+  for (const img of consumedImages) {
+    if (remaining <= budgetBytes) break;
+    remaining -= img.bytes;
+    evictedKeys.add(partKey(img.msgIdx, img.partIdx));
+  }
+  const budget = {
+    evicted: evictedKeys.size,
+    keptImages: imageCount - evictedKeys.size,
+    beforeBytes: total,
+    afterBytes: remaining,
+    budgetBytes,
+  };
+  if (evictedKeys.size === 0) return { body: openaiBody, budget };
+
+  // 替换为占位文本（copy-on-write：只复制发生替换的 content 与 message）。
+  let changedAny = false;
+  const newMessages = messages.map((m, i) => {
+    const content = m?.content;
+    if (!Array.isArray(content)) return m;
+    let changed = false;
+    const mapped = content.map((part, j) => {
+      if (evictedKeys.has(partKey(i, j))) {
+        changed = true;
+        return { type: 'text', text: HISTORY_IMAGE_PLACEHOLDER };
+      }
+      return part;
+    });
+    if (!changed) return m;
+    changedAny = true;
+    return { ...m, content: mapped };
+  });
+  // consumedImages 均来自 messages 数组，changedAny 必为 true；防御性原引用返回。
+  return { body: changedAny ? { ...openaiBody, messages: newMessages } : openaiBody, budget };
 }

@@ -33,7 +33,7 @@ import { Readable } from 'node:stream';
 import { resolveRef } from '../config.js';
 import { createAuth } from '../auth.js';
 import { runFallbackChain, UpstreamError, classifyFailure } from './fallback/engine.js';
-import { applyVisionRouting } from './vision-routing.js';
+import { applyVisionRouting, enforceImageByteBudget } from './vision-routing.js';
 import { parseEmbeddingsRequest, embed } from './embeddings.js';
 import { CodexProviderError } from './providers/codex/index.js';
 import { SseUsageTap, extractUsage } from '../monitor/extract.js';
@@ -92,6 +92,10 @@ export function createRequestHandler(deps) {
     requestMs: Math.max(50, (config.gateway?.timeouts?.requestSec ?? 120) * 1000),
     streamMs: Math.max(50, (config.gateway?.timeouts?.streamSec ?? 300) * 1000),
   };
+  // F7（2026-11-08）转发侧图片字节预算：请求体内 inline 图片累计超该值时，
+  // 已消费历史图最老优先替换为占位文本（enforceImageByteBudget，v1.2）。
+  // validateConfig 归一化默认 16MiB、0=关；非法值由配置层拦截，这里只做数值容错。
+  const imageBudgetBytes = (Number(config.gateway?.imageByteBudgetMb ?? 16) || 0) * 1024 * 1024;
   // Quota-exhaustion episode state for transition events (per process).
   const quotaEpisodeState = new Map();
   // Latest real successful request per requested model (process-local, not inferred from quota).
@@ -417,6 +421,23 @@ export function createRequestHandler(deps) {
         newImages: routing.newImages,
         placeholderCount: routing.placeholderCount,
         uncertain: routing.uncertain,
+        path: 'chat',
+      });
+    }
+
+    // ── Image byte budget（F7 v1.2）：视觉路由之后对转发体执行图片字节预算。
+    //    只淘汰「已消费」历史图（最老优先 → 占位文本）；未消费图（当前回合素材）
+    //    一律保像素；无可安全淘汰时照常转发并记事件暴露事实。──
+    const { body: budgetedBody, budget: imageBudget } = enforceImageByteBudget(openaiBody, imageBudgetBytes);
+    if (imageBudget) {
+      openaiBody = budgetedBody;
+      events.record('image_budget_evict', {
+        model,
+        evicted: imageBudget.evicted,
+        keptImages: imageBudget.keptImages,
+        beforeBytes: imageBudget.beforeBytes,
+        afterBytes: imageBudget.afterBytes,
+        budgetBytes: imageBudget.budgetBytes,
         path: 'chat',
       });
     }

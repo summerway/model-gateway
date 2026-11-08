@@ -25,8 +25,9 @@ test('未知键、错误类型、非 env 引用都会报出路径', () => {
   bad.newSection = {};
   bad.providers[0].apiKeyRef = 'sk-literal';
   bad.gateway.port = '8080';
+  bad.gateway.imageByteBudgetMb = 3.5;
   const errors = validateSchema(schema, bad);
-  for (const path of ['$.jobs.activate.modle', '$.newSection', '$.providers[0].apiKeyRef', '$.gateway.port']) {
+  for (const path of ['$.jobs.activate.modle', '$.newSection', '$.providers[0].apiKeyRef', '$.gateway.port', '$.gateway.imageByteBudgetMb']) {
     assert.ok(errors.some((e) => e.startsWith(path)), `missing error for ${path}: ${errors.join(' | ')}`);
   }
 });

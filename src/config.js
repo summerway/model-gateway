@@ -427,6 +427,12 @@ export function validateConfig(raw, { source = 'config' } = {}) {
   if (!Number.isFinite(circuit.cooldownSec) || circuit.cooldownSec <= 0) {
     errors.push('gateway.circuit.cooldownSec: must be a positive number (seconds)');
   }
+  // F7（2026-11-08）：转发请求体 inline 图片字节预算（MiB）。超预算时网关把「已消费」
+  // 历史图最老优先替换为占位文本（enforceImageByteBudget）；0 = 关闭。16 为默认。
+  const imageByteBudgetMb = num(gateway.imageByteBudgetMb, 16);
+  if (!Number.isInteger(imageByteBudgetMb) || imageByteBudgetMb < 0 || imageByteBudgetMb > 4096) {
+    errors.push('gateway.imageByteBudgetMb: must be an integer 0-4096 (MiB); 0 disables the image byte budget');
+  }
 
   // pricing：可选模型定价覆盖（$/Mtok），用于使用统计成本折算；缺省从 models.dev 取
   const pricingRaw = raw.pricing ?? {};
@@ -649,6 +655,7 @@ export function validateConfig(raw, { source = 'config' } = {}) {
       ...(gateway.adminKeyRef === undefined ? {} : { adminKeyRef: gateway.adminKeyRef }),
       timeouts,
       circuit,
+      imageByteBudgetMb,
     },
     providers: providers.map((p, idx) => {
       const norm = normalizedModels.get(idx) ?? { ids: [...(p.models ?? [])].filter((m) => typeof m === 'string'), defs: {}, routing: {} };
