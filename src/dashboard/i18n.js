@@ -251,6 +251,7 @@
     '耗时': 'Duration',
     '用量导入': 'Usage import',
     '暂无数据': 'No data',
+    '1 张': '1 image',
     '查看日志': 'View logs',
     '近 24 小时滚动窗口 · {v1} 条记录（最多拉取 200 条）': 'Rolling last 24 h · {v1} records (up to 200 fetched)',
     '窗口激活': 'Window activation',

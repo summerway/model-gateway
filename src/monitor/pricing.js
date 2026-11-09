@@ -191,6 +191,11 @@ export class PricingStore {
     return Object.fromEntries(this.names);
   }
 
+  /** 模型类型快照（models.dev info.type）：前端展示层量纲判定（image=按张计价）单点取用。 */
+  typesSnapshot() {
+    return Object.fromEntries(this.types);
+  }
+
   /** 模型输入能力（models.dev modalities.input，如 ['text','image','pdf']）；未收录返回 null。 */
   modalitiesFor(model) {
     return this.modalities.get(model) ?? null;

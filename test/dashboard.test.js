@@ -680,7 +680,7 @@ function loadConsoleView(extraLocation = {}, extraSandbox = {}) {
     fetchJson: () => new Promise(() => {}), // 真实声明在切片截断点之后，这里给悬挂实现
     ...extraSandbox,
   };
-  return runInNewContext(defs + '\nS = { providers: [], logs: [] };\n({ viewRequests, viewChannels, loadLG, uFiltersHtml, LG, U, state })', sandbox);
+  return runInNewContext(defs + '\nS = { providers: [], logs: [] };\n({ viewRequests, viewChannels, loadLG, lgRow, uFiltersHtml, LG, U, state, MODEL_TYPES })', sandbox);
 }
 
 test('logs view: 10 列表头 + observed 混排（用量导入/耗时—/成本4位）+ 上游模型改写 A → B + 未回报 usage 行', () => {
@@ -714,6 +714,29 @@ test('logs view: 10 列表头 + observed 混排（用量导入/耗时—/成本4
   const failed = viewRequests();
   assert.doesNotMatch(failed, /用量导入/, 'observed rows must not count as failed');
   assert.match(failed, /deepseek-v4-pro/, 'served failure stays visible');
+});
+
+test('logs view: 图片量纲行 token 列收敛「1 张」+———（modelTypes 单一数据源；旧版后端无字段回退 token 列）', async () => {
+  // 图片量纲数据（真实形态：codex 内置 image_gen 导入，usage 全 0、无 token 计量）+ 文本对照行 + 量纲映射
+  const resp = { logs: [
+    { ts: '2026-11-08T13:38:00.000Z', kind: 'observed', client: 'codex', providerId: 'openai', model: 'gpt-image-2', status: null, ok: null, latencyMs: null, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, reported: true, cost: 0 }, // 真实形态：costOf 0token×牌价=$0（models.dev 收录了 gpt-image token 价）
+    { ts: '2026-11-08T13:30:00.000Z', kind: 'observed', client: 'claude-code', providerId: 'claude', model: 'claude-opus-5-5', usage: { input: 2, output: 3521, cacheRead: 87993, cacheWrite: 2144 }, reported: true, cost: 0.098747 },
+  ], filters: { providers: [] }, totals: {}, modelNames: {}, modelTypes: { 'gpt-image-2': 'image' } };
+  const page = loadConsoleView({ hash: '#usage-channels' }, { fetchJson: () => Promise.resolve(resp) });
+  const { loadLG, LG, lgRow, MODEL_TYPES } = page;
+  await loadLG();
+  assert.equal(MODEL_TYPES.get('gpt-image-2'), 'image', 'modelTypes collected from response');
+  const imgRow = lgRow(LG.data.logs[0]);
+  assert.match(imgRow, /1 张/, 'image row shows per-image count in 输入 column');
+  assert.doesNotMatch(imgRow, /<td class="r num">0<\/td>/, 'no misleading zero token cells');
+  assert.ok((imgRow.match(/—/g) ?? []).length >= 5, 'at least 5 dashes: 输出/缓存×2/耗时/成本（costOf 折算量纲不适用，即使 $0 也—）');
+  assert.doesNotMatch(imgRow, /\$0\.0000/, 'no misleading folded token cost');
+  assert.match(imgRow, /用量导入/, 'image observed row keeps usage-import chip');
+  const txtRow = lgRow(LG.data.logs[1]);
+  assert.match(txtRow, /87,993/, 'text-model observed row keeps token rendering');
+  // 旧版后端（无 modelTypes）：回退 token 列，不炸、不虚构张数
+  MODEL_TYPES.clear();
+  assert.doesNotMatch(lgRow(LG.data.logs[0]), /1 张/, 'legacy backend falls back to token columns');
 });
 
 test('logs view: 渠道页「查看日志」hash 定位 —— 跳转锁定下拉，手动筛选不被残留锚点拉回', () => {

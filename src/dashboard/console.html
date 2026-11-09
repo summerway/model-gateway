@@ -515,6 +515,7 @@ const srcLabel = (c) => SRC_LABEL[c] ?? (c || t('其他'));
 const isAgentClient = (c) => !!AGENTS[c];
 // 模型 id 只是显示时把尾部的 major-minor 版本号换成点（claude-opus-5-5 → claude-opus-5.5）；数据层仍用原 id 匹配
 const MODEL_NAMES = new Map(); // id → 标准展示名（后端 models.dev 单一权威下发）；未命中时退回点号化 id
+const MODEL_TYPES = new Map(); // id → models.dev info.type（'image' 等）：明细行量纲判定（image=按张计价）
 const modelLabel = (id) => MODEL_NAMES.get(id) ?? String(id ?? '').replace(/-(\d+)-(\d+)$/, '-$1.$2');
 let PROV = {};
 const provName = (id) => PROV[id]?.name ?? ({ 'codex-local': t('Codex 本地订阅'), claude: 'Claude' }[id] ?? id ?? '—');
@@ -1560,6 +1561,7 @@ async function loadLG() {
     if (LG.prov && !(d.filters?.providers ?? []).some((x) => x.id === LG.prov)) { LG.prov = ''; LG.data = null; return loadLG(); }
     LG.data = d; LG.error = ''; LG.loadedOnce = true;
     for (const [k, v] of Object.entries(d.modelNames ?? {})) MODEL_NAMES.set(k, v);
+    for (const [k, v] of Object.entries(d.modelTypes ?? {})) MODEL_TYPES.set(k, v); // lgRow 量纲判定（旧版后端无此字段，空集回退 token 列）
   } catch (e) { if (tok === LG.tok) LG.error = e.usageDisabled ? 'usage-disabled' : e.message; }
   if (tok !== LG.tok) return;
   LG.loading = false;
@@ -1567,15 +1569,24 @@ async function loadLG() {
 }
 const fmtUsd4 = (n) => (typeof n === 'number' ? '$' + n.toFixed(4) : '—'); // 单请求成本小，田旧版 4 位小数口径
 function lgRow(l) {
+  // 图片量纲（typeFor='image'，按张计价无 token 价格）：token 四列收敛为「1 张」+———，成本列 costFor 无 token 价自然「—」。
+  // 行级张数恒 1（一行=一次生成调用）；served n>1 的 n 未落库（已知 GAP，展示层不虚构张数）。
+  // 判定先于 nrep：张数不依赖上游 usage 回报（失败/未回报的生图请求仍是图片量纲）
+  const img = MODEL_TYPES.get(l.model) === 'image';
   // 上游未回报 usage（失败请求/非生成端点）：输入/输出「暂无数据」，缓存与成本「—」
   const nrep = !l.usage || !l.reported;
-  const io = nrep
+  const io = img
+    ? `<td class="r num">${t('1 张')}</td><td class="r num">—</td><td class="r num">—</td><td class="r num">—</td>`
+    : nrep
     ? `<td class="r num muted">${t('暂无数据')}</td><td class="r num muted">${t('暂无数据')}</td><td class="r num">—</td><td class="r num">—</td>`
     : `<td class="r num">${fmtInt(l.usage.input)}</td><td class="r num">${fmtInt(l.usage.output)}</td><td class="r num">${fmtInt(l.usage.cacheWrite)}</td><td class="r num">${fmtInt(l.usage.cacheRead)}</td>`;
+  // 图片量纲成本一律—：costOf 是 token×牌价折算（0 token×价=$0.0000 数学对但量纲错）；
+  // 图片按张计价，models.dev 按张价未采集（已知 GAP），不虚构等值成本
+  const costCell = img ? '—' : fmtUsd4(l.cost);
   // observed（订阅直连导入）无成败口径：不参与失败/中断筛选，状态固定「用量导入」
   const st = l.kind === 'observed' ? ['ghost', t('用量导入')] : l.ok ? ['good', t('成功')] : l.clientAbort ? ['', t('中断')] : ['crit', I.crit + (l.status ?? t('失败'))];
   const model = l.upstreamModel && l.upstreamModel !== l.model ? `${esc(modelLabel(l.model))} <span class="muted">→ ${esc(modelLabel(l.upstreamModel))}</span>` : esc(modelLabel(l.model));
-  return `<tr><td class="num muted">${clock(l.ts)}</td><td>${esc(srcLabel(l.client))}</td><td><span class="muted">${esc(provName(l.providerId))}</span> · <span style="font-family:var(--mono);font-size:12.5px">${model}</span></td>${io}<td class="r num">${fmtUsd4(l.cost)}</td><td class="r num">${l.latencyMs != null ? (l.latencyMs / 1000).toFixed(1) + 's' : '—'}</td><td class="r"><span class="chip ${st[0]}">${st[1]}</span></td></tr>`;
+  return `<tr><td class="num muted">${clock(l.ts)}</td><td>${esc(srcLabel(l.client))}</td><td><span class="muted">${esc(provName(l.providerId))}</span> · <span style="font-family:var(--mono);font-size:12.5px">${model}</span></td>${io}<td class="r num">${costCell}</td><td class="r num">${l.latencyMs != null ? (l.latencyMs / 1000).toFixed(1) + 's' : '—'}</td><td class="r"><span class="chip ${st[0]}">${st[1]}</span></td></tr>`;
 }
 function viewRequests() {
   // 渠道页「查看日志」带渠道定位：锚点只在真实导航时采纳（hashchange 监听），渲染路径不重放 ——

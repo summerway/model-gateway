@@ -347,6 +347,8 @@ function displayModelFilter(pricing) {
         pricingFetchedAt: pricing?.fetchedAt ?? null,
         // 全局模型标准展示名（models.dev name）：前端所有展示位单点取用，避免各处自行拼装
         modelNames: pricing?.namesSnapshot?.() ?? null, // 测试桩/旧版可能不带 namesSnapshot
+        // 全局模型类型（models.dev info.type）：明细行展示层量纲判定（image=按张计价，token 列收敛为张数）
+        modelTypes: pricing?.typesSnapshot?.() ?? null, // 同上：测试桩/旧版可能不带 typesSnapshot
         agents: agentSnap().agents,
         devices: agentSnap().devices ?? [],
         ...data,
