@@ -32,8 +32,8 @@ test('third device win-pc renders its own region with its device name', () => {
 
 test('topology keeps Mac and NAS instances separate and connects only the keyed instance to the gateway', () => {
   const graph = build({
-    agents: [{ app: 'pi-agent', iconKind: 'pi', location: 'cloud' }],
-    keys: [{ app: 'pi-agent' }],
+    agents: [{ app: 'pi-agent', iconKind: 'pi', devices: ['nas'] }],
+    keys: [{ app: 'pi-agent', device: 'nas' }],
     providers: [channel('glm'), channel('claude', ['claude-model'], true)],
     topology: { directConnections: [{ app: 'pi-agent', device: 'mac', providerId: 'claude' }] },
   });
@@ -297,8 +297,8 @@ test('routable monitor seat (dashscope embeddings) connects through the gateway;
 
 test('default card copy stays Chinese', () => {
   const html = render({
-    agents: [{ app: 'claude-code', iconKind: 'claudecode', location: 'local' }],
-    keys: [{ app: 'claude-code' }],
+    agents: [{ app: 'claude-code', iconKind: 'claudecode', devices: ['mac'] }],
+    keys: [{ app: 'claude-code', device: 'mac' }],
     providers: [channel('glm')],
   });
   assert.ok(html.includes('链路拓扑'));
@@ -308,8 +308,8 @@ test('default card copy stays Chinese', () => {
 
 test('helpers.labels overrides copy per key while untouched keys keep their defaults', () => {
   const html = render({
-    agents: [{ app: 'claude-code', iconKind: 'claudecode', location: 'local' }],
-    keys: [{ app: 'claude-code' }],
+    agents: [{ app: 'claude-code', iconKind: 'claudecode', devices: ['mac'] }],
+    keys: [{ app: 'claude-code', device: 'mac' }],
     providers: [channel('glm')],
   }, { labels: { title: 'Routing', modes: { multi: ['Concurrent', 'tip'] }, device: { mac: 'Laptop' } } });
   assert.ok(html.includes('Routing'));

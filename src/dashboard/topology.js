@@ -41,8 +41,8 @@ function build(data, labelOverride) {
  const edge=(a,b,type='call')=>{const id=JSON.stringify([a,b,type]);if(!edges.some(x=>x.id===id))edges.push({id,a,b,type});return id;};
  const agents=new Map((data.agents??[]).map(a=>[a.app,a]));
  const sources=new Map();
- // 来源节点 = app × 设备（MG29）：key 声明的 device 优先；v1 注册表无 device → 按 location 推 mac/nas。
- const source=(app,device)=>{const a=agents.get(app);device=device??({local:'mac',cloud:'nas'}[a?.location]??'unknown');const id=JSON.stringify(['source',app,device]);add({id,type:'source',app,device,label:a?.label??(a?.iconKind==='pi'?'Pi':a?.iconKind==='claudecode'?'Claude Code':a?.iconKind==='codex'?'Codex':a?.iconKind==='openclaw'?'OpenClaw':app),icon:a?.iconKind??(/claude/.test(app)?'claudecode':/codex/.test(app)?'codex':null)});sources.set(app,id);return id;};
+ // 来源节点 = app × 设备（MG29）：key 声明的 device；未声明 → unknown 泳道。
+ const source=(app,device)=>{const a=agents.get(app);device=device??'unknown';const id=JSON.stringify(['source',app,device]);add({id,type:'source',app,device,label:a?.label??app,icon:a?.iconKind??(/claude/.test(app)?'claudecode':/codex/.test(app)?'codex':null)});sources.set(app,id);return id;};
  add({id:'gateway',type:'gateway',label:'Model Gateway',image:'gateway'});
  const grouped=new Map();
  for(const g of cfg.appGroups??[]) for(const app of g.apps)grouped.set(app,g);

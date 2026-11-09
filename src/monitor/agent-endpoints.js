@@ -1,48 +1,16 @@
 // agent-endpoints.js — 设备 / agent / 端点注册表的只读视图：skills 仓 distribution.json（唯一数据源）。
 // v2（docs/plan/2026-11-06-device-registry.md §3）：agents（名称/图标/检测规则）、devices（设备 Tag、
 // platform、指纹）、endpoints（agent + devices[] + dir）；页面名称、图标、设备 Tag 全部取自文件。
-// v1（过渡期双读，MG30 删除）：endpoints 只有 type，mac-symlink → 本地（Mac）、nas-dist-dir → 云端（NAS）。
+// 只认 v2：v1（endpoints 只有 type、按 type 推本地/云端）已于 MG30 移除，读到 v1 → stale + 「需 v2」。
 // endpoint id 与 gateway.keys[].app 对应；agent key 另带 device（agent × 设备）。
 // 启动读一次、之后定时重读；文件缺失/解析失败/约束违例 → 保留上次结果并标 stale（首读失败 → 空映射）。
 // skills-admin 服务只跑在 Mac 127.0.0.1，NAS 上的网关访问不到，所以读文件而不是调它的 API。
 
 import { readFileSync } from 'node:fs';
 
-const LOCATION = { 'mac-symlink': 'local', 'nas-dist-dir': 'cloud' };
-const PLATFORM_LOCATION = { mac: 'local', nas: 'cloud' };
 const SLUG = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
-/** endpoint id → 官方应用名（两套系统统一规则：应用图标 + 端点角标 + 官方名称；未知 → id 原样）。 */
-const OFFICIAL_NAME = [
-  [/claude/, 'Claude Code'],
-  [/codex/, 'Codex'],
-  [/openclaw/, 'OpenClaw'],
-  [/(^|-)pi(-|$)/, 'Pi'],
-];
-
-/** v1 兜底：endpoint id → 页面图标类型（未识别 → null，页面只显示名称）。 */
-export function iconKindOf(id) {
-  if (/claude/.test(id)) return 'claudecode';
-  if (/codex/.test(id)) return 'codex';
-  if (/openclaw/.test(id)) return 'openclaw';
-  if (/(^|-)pi(-|$)/.test(id)) return 'pi';
-  return null;
-}
-
-/** v1 兜底：endpoint id → 官方应用名（未识别 → id 原样）；v2 取 agents[agent].label。 */
-export function officialNameOf(id) {
-  return OFFICIAL_NAME.find(([re]) => re.test(id))?.[1] ?? id;
-}
-
 const isMap = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-
-function parseV1(endpoints) {
-  const rank = { local: 0, cloud: 1, unknown: 2 };
-  const agents = Object.entries(endpoints)
-    .map(([app, ep]) => ({ app, iconKind: iconKindOf(app), location: LOCATION[ep?.type] ?? 'unknown', label: officialNameOf(app) }))
-    .sort((a, b) => rank[a.location] - rank[b.location]);
-  return { version: 1, agents, devices: [] };
-}
 
 function parseV2(doc) {
   const { agents: catalog, devices: rawDevices, endpoints } = doc;
@@ -66,7 +34,7 @@ function parseV2(doc) {
     return {
       app, agent: ep.agent, label: typeof a.label === 'string' && a.label ? a.label : ep.agent,
       iconKind: typeof a.icon === 'string' && a.icon ? a.icon : null,
-      platform, devices: [...ep.devices], location: PLATFORM_LOCATION[platform] ?? 'unknown',
+      platform, devices: [...ep.devices],
     };
   });
   // 设备顺序 = 文件顺序；端点按首个绑定设备的顺序排，未绑定设备的最后（同组保持文件顺序）
@@ -81,18 +49,12 @@ export function parseRegistry(text) {
   const doc = JSON.parse(text);
   const endpoints = doc?.endpoints;
   if (!isMap(endpoints)) throw new Error('distribution.json: endpoints 不是映射');
-  if (doc.version === 2) return parseV2(doc);
-  if (doc.version !== undefined && doc.version !== 1) throw new Error(`distribution.json: 不支持的 version ${doc.version}`);
-  return parseV1(endpoints);
-}
-
-/** 兼容旧调用：只返回 agents 列表。 */
-export function parseAgentEndpoints(text) {
-  return parseRegistry(text).agents;
+  if (doc.version !== 2) throw new Error(`distribution.json: 不支持的 version ${doc.version ?? '（缺省，即 v1）'}，需 v2`);
+  return parseV2(doc);
 }
 
 /**
- * key 设备绑定交叉校验（MG26）：只在 v2 下检查 —— app 是端点的 key 必须带 device、device 必须已注册、
+ * key 设备绑定交叉校验（MG26）：注册表已装载时检查 —— app 是端点的 key 必须带 device、device 必须已注册、
  * 端点必须绑定了该设备；业务应用 key（app 不是端点）device 可选，写了也必须已注册。
  * @returns {{ app, device, reason }[]}
  */

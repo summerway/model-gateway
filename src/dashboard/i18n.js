@@ -129,8 +129,6 @@
     '{v1}（近 {v2} 天）': '{v1} (last {v2} days)',
     '来源用量': 'Source usage',
     '模型用量': 'Model usage',
-    '本地': 'Local',
-    '云端': 'Cloud',
     '含订阅直连用量（无请求数口径），仅统计经网关请求': 'Includes direct subscription usage without request counts. Only gateway requests are counted.',
     '（部分）': ' (partial)',
     '未提供': 'N/A',

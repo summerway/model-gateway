@@ -1366,14 +1366,12 @@ function viewChannels() {
   return subTabs('usage-channels', kindSeg()) + `<div class="view">${uFiltersHtml()}${inner}</div>`;
 }
 
-/* ── 设备 Tag（MG29）：distribution.json v2 devices 的 label；v1 注册表回退「本地 / 云端」 ── */
+/* ── 设备 Tag（MG29）：distribution.json v2 devices 的 label ── */
 function deviceLabelOf(id) {
   return S?.deviceRegistry?.find((d) => d.id === id)?.label ?? ({ gateway: t('网关'), nas: 'NAS', mac: 'Mac' }[id] ?? id);
 }
 function deviceChips(a) {
-  if (a?.devices?.length) return a.devices.map((d) => `<span class="chip ghost">${esc(deviceLabelOf(d))}</span>`).join(' ');
-  if (!a?.location || a.location === 'unknown') return '';
-  return `<span class="chip ghost">${a.location === 'local' ? t('本地') : t('云端')}</span>`;
+  return (a?.devices ?? []).map((d) => `<span class="chip ghost">${esc(deviceLabelOf(d))}</span>`).join(' ');
 }
 
 /* ── 用量 · 设备：注册设备 ⨝ 在场 ⨝ 用量（MG29）；未注册设备只读虚线卡片，注册在 skills-admin 完成 ── */
