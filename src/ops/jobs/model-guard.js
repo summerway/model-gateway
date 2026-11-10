@@ -112,6 +112,11 @@ export function buildUniverse(apiJson, families = FAMILIES) {
         type: info?.type ?? null,
         ctx: info?.limit?.context ?? info?.limit_context ?? null,
         maxout: info?.limit?.output ?? info?.limit_output ?? null,
+        // 发布时间与生命周期标记（对比卡展示）：models.dev 的 release_date 是
+        // YYYY-MM-DD；status: 'deprecated' 是上游已弃用条目（如 deepseek-v4-flash
+        // 是 v4.1-flash 的弃用别名，其 release_date/description 系 1017 快照拷贝）
+        released: info?.release_date ?? null,
+        status: info?.status ?? null,
       };
     }
     out[fam] = found;

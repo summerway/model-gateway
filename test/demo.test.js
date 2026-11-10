@@ -99,7 +99,7 @@ test('demo server serves populated real dashboard APIs without outbound attempts
   assert.equal(dashboard.providers.find(p => p.id === 'glm-coding').quota.fiveHour.usedPercent, 93);
   assert.ok(dashboard.providers.find(p => p.id === 'codex').healthy);
   const inbox = await get('/internal/inbox');
-  assert.equal(inbox.pending, 1);
+  assert.equal(inbox.pending, 2);
   assert.equal(inbox.items[0].kind, 'upgrade');
   assert.ok((await get('/internal/activator'))['glm-coding'].lastResetHandledAt);
   const served = await get('/internal/usage/daily?groupBy=client,provider,model&kind=served');

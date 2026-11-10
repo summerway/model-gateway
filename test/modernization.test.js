@@ -267,18 +267,29 @@ test('model-guard start 后立即恢复 state 快照供 catalogHas 兜底', asyn
   assert.equal(guard.catalogHas('m'),true,'start 后立即从 state 恢复');
   guard.timer?.unref?.(); clearInterval(guard.timer);
 });
-test('new-series candidate (no old) replaces the reference model — first non-monitor, console-parity', async t => {
+test('new-series candidate (no old) replaces the reference model — item.ref first, then first non-monitor', async t => {
   const box = inbox(t, { onChange: () => true });
-  const cfg = config(); cfg.providers[0].models = [{ id: 'mon', monitor: true }, 'm'];
+  const cfg = config(); cfg.providers[0].models = [{ id: 'mon', monitor: true }, 'evergreen', 'm'];
   writeFileSync(box.configPath, JSON.stringify(cfg));
-  await box.reconcile([{ kind: 'upgrade', providerId: 'p', family: 'gpt', old: null, model: 'n', info: { cost: { input: 1, output: 2 } } }]);
+  await box.reconcile([{ kind: 'upgrade', providerId: 'p', family: 'gpt', old: null, model: 'n', info: { cost: { input: 1, output: 2 } }, ref: 'm', refinfo: { cost: { input: 1, output: 2 } } }]);
   const item = box.items[0];
   assert.equal(item.old, null);
-  const pv = box.preview(item.id, 'replace'); // 新系列替换参照（此前服务端 400 无效操作）
-  assert.deepEqual(pv.before, ['mon', 'm']);
-  assert.deepEqual(pv.after, ['mon', 'n'], '替换第一个非 monitor 模型（monitor 展示位不动）');
+  const pv = box.preview(item.id, 'replace');
+  assert.deepEqual(pv.before, ['mon', 'evergreen', 'm']);
+  assert.deepEqual(pv.after, ['mon', 'evergreen', 'n'], '替换 item.ref 指向的参照（与对比表 refinfo 同源），不误伤 evergreen 主力模型');
   await box.apply(pv.token);
-  assert.deepEqual(JSON.parse(readFileSync(box.configPath)).providers[0].models, [{ id: 'mon', monitor: true }, 'n']);
+  assert.deepEqual(JSON.parse(readFileSync(box.configPath)).providers[0].models, [{ id: 'mon', monitor: true }, 'evergreen', 'n']);
+});
+test('new-series replace falls back to first non-monitor when item.ref is absent or stale', async t => {
+  const box = inbox(t);
+  for (const ref of [undefined, 'gone']) {
+    const cfg = config(); cfg.providers[0].models = [{ id: 'mon', monitor: true }, 'm'];
+    writeFileSync(box.configPath, JSON.stringify(cfg));
+    const box2 = box; // 同一 box 复用：reconcile 幂等更新同一条目
+    await box2.reconcile([{ kind: 'upgrade', providerId: 'p', family: 'gpt', old: null, model: 'n', info: {}, ...(ref ? { ref } : {}) }]);
+    const pv = box2.preview(box2.items[0].id, 'replace');
+    assert.deepEqual(pv.after, ['mon', 'n'], `ref=${ref} 回落第一个非 monitor 模型`);
+  }
 });
 test('new-series replace fails closed when the provider has no non-monitor reference', async t => {
   const box = inbox(t);

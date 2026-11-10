@@ -16,14 +16,17 @@ export class InboxError extends Error {
 }
 
 /** Only the selected provider's models block is edited; unknown YAML forms fail closed.
- *  replace 的替换目标：item.old（升级）或同渠道第一个非 monitor 模型（新系列替换参照，
- *  与控制台参照口径一致）。 */
+ *  replace 的替换目标：item.old（升级）或新系列参照 —— 优先 item.ref（guard 附带，与
+ *  对比表 refinfo 同源；deepseek 等渠道首个非 monitor 模型是 evergreen id 时，两者
+ *  会分叉：表头若显示 evergreen 而数据列是 ref 模型，用户会误读能力口径）；无 ref
+ *  或 ref 不在目录时回落同渠道第一个非 monitor 模型（与控制台参照口径一致）。 */
 export function editModels(text, item, action) {
   const raw = parse(text);
   const provider = raw.providers?.find(p => p.id === item.providerId);
   if (!provider) throw new InboxError('目标渠道已不存在，请重新巡检');
+  const ranked = provider.models.filter(m => !m.monitor).map(mid).filter(id => id !== item.model);
   const oldId = item.old
-    ?? (action === 'replace' ? provider.models.filter(m => !m.monitor).map(mid).find(id => id !== item.model) : undefined);
+    ?? (action === 'replace' ? (ranked.includes(item.ref) ? item.ref : ranked[0]) : undefined);
   if (action === 'replace' && oldId == null) throw new InboxError('没有可替换的参照模型', 400);
   const ids = provider.models.map(mid);
   if (action !== 'add' && !ids.includes(oldId)) throw new InboxError('当前模型已改变，请重新巡检');

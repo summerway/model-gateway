@@ -38,8 +38,8 @@ test('classifyModel: gpt/glm/deepseek 系列与 tier 解析', () => {
 test('buildUniverse: models.dev api.json → family 分桶（无计费条目剔除）', () => {
   const api = {
     openai: { models: {
-      'gpt-6-sol': { cost: { input: 1.25, output: 10 }, limit_context: 400000, limit_output: 128000 },
-      'gpt-6.5-sol': { cost: { input: 1.5, output: 12 }, limit_context: 400000, limit_output: 128000 },
+      'gpt-6-sol': { cost: { input: 1.25, output: 10 }, limit_context: 400000, limit_output: 128000, release_date: '2026-01-15' },
+      'gpt-6.5-sol': { cost: { input: 1.5, output: 12 }, limit_context: 400000, limit_output: 128000, status: 'deprecated' },
       'o3': { cost: { input: 2, output: 8 } }, // 不匹配系列 pattern
     } },
     zai: { models: {
@@ -59,6 +59,10 @@ test('buildUniverse: models.dev api.json → family 分桶（无计费条目剔�
   assert.deepEqual(Object.keys(u.deepseek), ['deepseek-v4-pro', 'deepseek-v4.5-pro']);
   assert.equal(u.gpt['gpt-6.5-sol'].tier, 'sol');
   assert.equal(u.gpt['gpt-6.5-sol'].cost.input, 1.5);
+  assert.equal(u.gpt['gpt-6-sol'].released, '2026-01-15');
+  assert.equal(u.gpt['gpt-6-sol'].status, null);
+  assert.equal(u.gpt['gpt-6.5-sol'].released, null);
+  assert.equal(u.gpt['gpt-6.5-sol'].status, 'deprecated');
 });
 
 // ── 决策护栏 ────────────────────────────────────────────────────

@@ -1440,7 +1440,8 @@ function infoRows(cand, cur) {
   const mods = (i) => (i?.modalities?.input ?? []).map((x) => MOD[x] ?? x).join(MGI18n.lang === 'en' ? ', ' : '、') || '—';
   const price = (i, k) => i?.cost?.[k] != null ? '$' + i.cost[k] : '—';
   const delta = (k) => { const a = cur?.cost?.[k], b = cand?.cost?.[k]; if (a == null || b == null || !a) return ''; const d = (b - a) / a; if (!d) return `<span class="muted">${t('持平')}</span>`; return `<span class="${d > 0 ? 'delta-up' : 'delta-down'}">${d > 0 ? '↑' : '↓'}${Math.abs(d * 100).toFixed(0)}%</span>`; };
-  return [[t('输入能力'), mods(cur), mods(cand), ''], [t('输入价格（每百万）'), price(cur, 'input'), price(cand, 'input'), delta('input')], [t('输出价格（每百万）'), price(cur, 'output'), price(cand, 'output'), delta('output')], [t('上下文'), cur?.ctx ? fmtInt(cur.ctx) : '—', cand?.ctx ? fmtInt(cand.ctx) : '—', ''], [t('最大输出'), cur?.maxout ? fmtInt(cur.maxout) : '—', cand?.maxout ? fmtInt(cand.maxout) : '—', '']];
+  const dep = (i) => i?.status === 'deprecated' ? `<span class="chip warn">${t('已弃用')}</span>` : '';
+  return [[t('输入能力'), mods(cur), mods(cand), ''], [t('发布时间'), cur?.released ?? '—', cand?.released ?? '—', ''], [t('输入价格（每百万）'), price(cur, 'input'), price(cand, 'input'), delta('input')], [t('输出价格（每百万）'), price(cur, 'output'), price(cand, 'output'), delta('output')], [t('上下文'), cur?.ctx ? fmtInt(cur.ctx) : '—', cand?.ctx ? fmtInt(cand.ctx) : '—', ''], [t('最大输出'), cur?.maxout ? fmtInt(cur.maxout) : '—', cand?.maxout ? fmtInt(cand.maxout) : '—', '']];
 }
 const sameAs = (i) => i.refinfo && JSON.stringify([i.info?.cost?.input, i.info?.cost?.output, i.info?.ctx, i.info?.maxout]) === JSON.stringify([i.refinfo.cost.input, i.refinfo.cost.output, i.refinfo.ctx, i.refinfo.maxout]);
 function viewSuggestions() {
@@ -1453,10 +1454,11 @@ function viewSuggestions() {
     : '';
   const KIND = { upgrade: (i) => i.old ? t('升级') : t('新系列'), retire: () => t('疑似退役') };
   const cards = items.map((i) => {
-    const ref = i.old ?? (PROV[i.providerId]?.models.find((m) => !m.monitor)?.id ?? null);
+    const pms = (PROV[i.providerId]?.models ?? []).filter((m) => !m.monitor).map((m) => (typeof m === 'string' ? m : m?.id));
+    const ref = i.old ?? (pms.includes(i.ref) ? i.ref : pms[0]) ?? null;
     const acts = i.kind === 'retire' ? [['remove', t('确认移除'), 'danger'], ['dismiss', t('放弃'), '']] : i.old ? [['add', t('添加并保留旧版'), 'primary'], ['replace', t('替换旧版'), ''], ['dismiss', t('放弃'), '']] : [['add', t('添加'), 'primary'], ['replace', t('替换 {v1}', { v1: ref ? modelLabel(ref) : t('现有') }), ''], ['dismiss', t('放弃'), '']];
     return `<article class="card sugg"><div class="sugg-h">${provLogo(PROV[i.providerId] ?? { id: i.providerId, name: provName(i.providerId) }, true)}<b>${esc(provName(i.providerId))}</b><span class="chip info">${KIND[i.kind](i)}</span><span class="when">${t('{v1}确认', { v1: relTime(i.lastSeen) })}</span></div>
-      <div class="tbl-wrap"><table class="tbl cmp"><thead><tr><th></th><th>${t('现有 ·')} <span style="font-family:var(--mono)">${esc(modelLabel(ref))}</span></th><th>${t('发现 ·')} <span style="font-family:var(--mono);color:var(--accent)">${esc(modelLabel(i.model))}</span></th><th>${t('变化')}</th></tr></thead>
+      <div class="tbl-wrap"><table class="tbl cmp"><thead><tr><th></th><th>${t('现有 ·')} <span style="font-family:var(--mono)">${esc(modelLabel(ref))}</span> ${dep(i.oldinfo ?? i.refinfo)}</th><th>${t('发现 ·')} <span style="font-family:var(--mono);color:var(--accent)">${esc(modelLabel(i.model))}</span> ${dep(i.info)}</th><th>${t('变化')}</th></tr></thead>
       <tbody>${infoRows(i.info, i.oldinfo ?? i.refinfo).map(([k, a, b, d]) => `<tr><td>${k}</td><td class="num">${a}</td><td class="num">${b}</td><td>${d}</td></tr>`).join('')}</tbody></table></div>
       ${i.old ? '' : `<p class="muted" style="margin:0;font-size:12px">${t('「发现」是新系列、没有旧版；「现有」列取同渠道模型 {v1} 作对比基准，点「替换」会用发现的模型直接换掉它。{v2}', { v1: esc(modelLabel(ref)), v2: sameAs(i) ? `<b>${t('发现与现有的价格、能力、上下文完全一致，可能只是同一模型的新名字。')}</b>` : '' })}</p>`}
       <div class="actions">${acts.map(([a, l, cls]) => `<button class="btn ${cls}" type="button" data-act="${a}" data-id="${i.id}">${l}</button>`).join('')}</div></article>`;
@@ -1467,7 +1469,7 @@ function viewSuggestions() {
 function openConfirm(id, act) {
   const i = S.inbox.find((x) => x.id === id); if (!i) return;
   const p = PROV[i.providerId]; const before = (p?.models ?? []).filter((m) => !m.monitor).map((m) => m.id);
-  const ref = i.old ?? before[0] ?? null;
+  const ref = i.old ?? (before.includes(i.ref) ? i.ref : before[0]) ?? null;
   const after = act === 'add' ? [...before, i.model] : act === 'replace' ? before.map((m) => m === ref ? i.model : m) : act === 'remove' ? before.filter((m) => m !== i.old) : before;
   const TITLE = { add: t('添加模型'), replace: t('替换模型'), remove: t('确认移除'), dismiss: t('放弃此建议') };
   const diff = act === 'dismiss' ? `<p class="muted" style="margin:0">${t('不改配置；以后出现更高版本仍会提醒。')}</p>` : `<div class="diff">${before.filter((m) => !after.includes(m)).map((m) => `<div class="del">- ${esc(modelLabel(m))}</div>`).join('')}${before.filter((m) => after.includes(m)).map((m) => `<div>  ${esc(modelLabel(m))}</div>`).join('')}${after.filter((m) => !before.includes(m)).map((m) => `<div class="add">+ ${esc(modelLabel(m))}</div>`).join('')}</div>`;

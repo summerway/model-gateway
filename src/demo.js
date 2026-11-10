@@ -45,11 +45,11 @@ export function installFetchGuard(events) {
 
 // Small frozen models.dev sample (2026-11-04), $/M tokens. Demo never refreshes it.
 const MODELS = {
-  'glm-5.3': { name: 'GLM-5.3', input: 1.4, output: 4.4, cacheRead: 0.26 },
-  'deepseek-v4-pro': { name: 'DeepSeek V4 Pro', input: 1.74, output: 3.48 },
-  'deepseek-flash': { name: 'DeepSeek V4.1 Flash 1017', input: 0.15, output: 0.6, cacheRead: 0.003 },
-  'gpt-6-sol': { name: 'GPT-6 Sol', input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
-  'gpt-6.1-sol': { name: 'GPT-6.1 Sol', input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+  'glm-5.3': { name: 'GLM-5.3', input: 1.4, output: 4.4, cacheRead: 0.26, released: '2026-08-14' },
+  'deepseek-v4-pro': { name: 'DeepSeek V4 Pro', input: 1.74, output: 3.48, released: '2026-08-13' },
+  'deepseek-flash': { name: 'DeepSeek V4.1 Flash 1017', input: 0.15, output: 0.6, cacheRead: 0.003, released: '2026-10-17' },
+  'gpt-6-sol': { name: 'GPT-6 Sol', input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5, released: '2026-09-22' },
+  'gpt-6.1-sol': { name: 'GPT-6.1 Sol', input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5, released: '2026-09-29' },
   'gpt-6-luna': { name: 'GPT-6 Luna', input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
   'claude-sonnet-5-5': { name: 'Claude Sonnet 5.5', input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
   'claude-haiku-5-5': { name: 'Claude Haiku 5.5', input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
@@ -145,12 +145,24 @@ export function seedDemo({ usageLog, events, quotaProbe, activator, inbox, prici
   }
 
   const metadata = id => ({ cost: { input: MODELS[id].input, output: MODELS[id].output },
-    modalities: { input: ['text', 'image'], output: ['text'] }, ctx: 1050000 });
+    modalities: { input: ['text', 'image'], output: ['text'] }, ctx: 1050000,
+    released: MODELS[id].released ?? null });
+  // 新系列发现卡（复刻 2026-11 deepseek 场景）：无 old、ref=同渠道可比参照、
+  // 发现条目上游已弃用 —— 展示发布时间行与「已弃用」标记
+  const v4proRef = { cost: { input: MODELS['deepseek-v4-pro'].input, output: MODELS['deepseek-v4-pro'].output },
+    modalities: { input: ['text'], output: ['text'] }, ctx: 1050000, released: MODELS['deepseek-v4-pro'].released };
   inbox.items = [{ id: createHash('sha256').update('demo:codex:upgrade:gpt-6.1-sol').digest('hex'),
     kind: 'upgrade', providerId: 'codex', family: 'gpt', old: 'gpt-6-sol', model: 'gpt-6.1-sol',
     info: metadata('gpt-6.1-sol'), oldinfo: metadata('gpt-6-sol'),
     reason: '发现同系列新版本，缓存读取价格更低', status: 'pending', read: false,
     firstSeen: stamp(now - 2 * 3600000), lastSeen: stamp(now),
+  }, { id: createHash('sha256').update('demo:deepseek:new-family:deepseek-v4-flash').digest('hex'),
+    kind: 'upgrade', providerId: 'deepseek', family: 'deepseek', old: null, model: 'deepseek-v4-flash',
+    ref: 'deepseek-v4-pro', refinfo: v4proRef,
+    info: { cost: { input: 0.15, output: 0.6, cacheRead: 0.003 }, modalities: { input: ['text', 'image'], output: ['text'] },
+      ctx: 1048576, maxout: 393216, released: '2026-10-17', status: 'deprecated' },
+    reason: '发现新系列', status: 'pending', read: false,
+    firstSeen: stamp(now - 26 * 3600000), lastSeen: stamp(now),
   }];
   events.record('activation', { ts: stamp(now - 1.5 * 3600000), providerId: 'glm-coding', model: 'glm-5.3', ok: true });
   events.record('fallback', { ts: stamp(now - 12 * 60000), model: 'glm-5.3', from: 'glm-coding', to: 'openrouter', status: 429 });

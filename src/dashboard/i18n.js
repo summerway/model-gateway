@@ -188,6 +188,8 @@
     '这个渠道没有可路由模型': 'No routable models in this channel',
     '模型与调用链': 'Models & fallback chains',
     '输入能力': 'Input capabilities',
+    '发布时间': 'Released',
+    '已弃用': 'Deprecated',
     '调用链': 'Fallback chain',
     '持平': 'Unchanged',
     '输入价格（每百万）': 'Input price (per million)',
