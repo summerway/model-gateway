@@ -513,6 +513,75 @@
         }
       }
     },
+    "modelMeta": {
+      "type": "object",
+      "description": "目录元数据本地覆盖（按公开模型 id；/v1/models 富化，models.dev 为基线、此处覆盖优先；unknown 模型 id 由 validateConfig 拒绝）",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "contextWindow": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "maxTokens": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "reasoning": {
+            "type": "boolean"
+          },
+          "input": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "x_pi": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "thinkingLevelMap": {
+                "type": "object"
+              },
+              "cost": {
+                "type": "object",
+                "required": [
+                  "input",
+                  "output"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "input": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "output": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "cacheRead": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "cacheWrite": {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                }
+              }
+            },
+            "description": "pi 客户端透传覆盖块（thinkingLevelMap / cost 展示口径覆盖）"
+          }
+        }
+      }
+    },
     "notify": {
       "type": "object",
       "additionalProperties": false,

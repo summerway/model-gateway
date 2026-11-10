@@ -34,6 +34,7 @@ import { resolveRef } from '../config.js';
 import { createAuth } from '../auth.js';
 import { runFallbackChain, UpstreamError, classifyFailure } from './fallback/engine.js';
 import { applyVisionRouting, enforceImageByteBudget } from './vision-routing.js';
+import { modelMetaSnapshot } from './model-meta.js';
 import { parseEmbeddingsRequest, embed } from './embeddings.js';
 import { CodexProviderError } from './providers/codex/index.js';
 import { SseUsageTap, extractUsage } from '../monitor/extract.js';
@@ -251,16 +252,23 @@ export function createRequestHandler(deps) {
     const models = new Map();
     for (const p of catalog.providers) {
       for (const id of p.models) {
-        if (!models.has(id)) models.set(id, { id, providers: [] });
-        models.get(id).providers.push(p.id);
+        if (!models.has(id)) models.set(id, { id, providers: [], owners: [] });
+        const m = models.get(id);
+        m.providers.push(p.id);
+        m.owners.push(p);
       }
     }
     for (const id of config.claude?.models ?? []) {
-      if (!models.has(id)) models.set(id, { id, providers: ['claude'], displayOnly: true });
+      if (!models.has(id)) models.set(id, { id, providers: ['claude'], displayOnly: true, owners: [] });
     }
+    // 目录元数据合成（models.dev 基线 + config.modelMeta 覆盖）：拉取端
+    // （pi 扩展等）据此免维护同步；字段缺省 null，meta_complete 标注完备性。
+    // pricing 依赖缺位（嵌入场景/测试）时降级为基础条目，不拖垮目录接口。
+    const metaCfg = catalog.modelMeta ?? {};
     return { object: 'list', data: [...models.values()].map(m => ({
       id: m.id, object: 'model', owned_by: m.displayOnly ? 'claude-subscription' : 'model-gateway',
       providers: m.providers, routable: !m.displayOnly,
+      ...(pricing ? modelMetaSnapshot(m.id, { owners: m.owners, meta: metaCfg[m.id], pricing }) : {}),
     })) };
   }
   const adminRoute = createAdminRoutes({

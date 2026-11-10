@@ -32,7 +32,9 @@ const configDir = process.env.MODEL_GATEWAY_CONFIG_DIR ?? (demo ? 'config/demo' 
 const configPath = findConfigFile(configDir);
 const config = loadConfig(configDir);
 
-const catalog = { providers: config.providers };
+// catalog 活引用：reloadCatalog 原地替换（router 持闭包引用）。modelMeta 随
+// 目录一起热重载（/v1/models 富化用，与 providers 同源同生命周期）。
+const catalog = { providers: config.providers, modelMeta: config.modelMeta };
 const events = demoEvents ?? new EventLog(500);
 const auth = createAuth(config, { events });
 if (auth.mode === 'legacy') events.record('security_legacy_ip_trust', { hint: '配置 gateway.adminKeyRef 以启用 token 鉴权' });
@@ -189,6 +191,7 @@ function reloadCatalog() {
   try {
     const fresh = loadConfig(configDir);
     catalog.providers = fresh.providers;
+    catalog.modelMeta = fresh.modelMeta;
     // ModelGuard 持有的旧数组引用同步刷新（catalog.providers 被重新赋值后旧引用
     // 会与实际目录脱钩，导致后续 runOnce 的 deployed 基线陈旧）
     modelGuard.providers = fresh.providers;

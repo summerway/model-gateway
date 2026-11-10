@@ -283,6 +283,19 @@ notify:
 #     cacheRead: 0.125
 #     cacheWrite: 1.25
 
+# 目录元数据本地覆盖（可选；按公开模型 id）。/v1/models 富化用：
+# models.dev 为基线（name/limit/modalities/cost 自动取），此处覆盖优先。
+# 拉取端（如 pi 的 gateway-models 扩展）据此免维护同步模型清单与元数据。
+# modelMeta:
+#   glm-5.3:
+#     contextWindow: 136384        # 覆盖 models.dev limit.context（如 pi 压缩阈值调优值）
+#     reasoning: true              # models.dev 无布尔 reasoning 位；声明给目录拉取端
+#   gpt-6.1-terra:
+#     input: [text, image, pdf]    # 覆盖 provider 声明（如裸字符串模型缺省 [text]）
+#     x_pi:                        # 客户端透传白名单块（pi 扩展消费）
+#       thinkingLevelMap: { off: none, low: low, medium: medium, high: high, max: max }
+#       cost: { input: 0, output: 0 }  # pi 端成本展示口径覆盖（如订阅零边际；不影响网关看板定价）
+
 # 模型收件箱：邮件提供的页面入口；设为实际网关访问地址。
 modelInbox:
   publicUrl: https://gateway.example.com

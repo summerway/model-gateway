@@ -46,6 +46,7 @@ export class PricingStore {
     this.names = new Map(); // models.dev 展示名：model id → 'Claude Sonnet 4.5'（全局标准名称单一权威）
     this.modalities = new Map(); // models.dev modalities.input：model id → ['text','image','pdf'...]
     this.types = new Map(); // models.dev info.type：model id → 'chat'|'image'|...（全量收录，含无价条目）
+    this.limits = new Map(); // models.dev limit：model id → {context, output}（/v1/models 元数据基线）
     this.fetchedAt = null;
     this.lastError = null;
     this.ready = Promise.resolve();
@@ -83,6 +84,7 @@ export class PricingStore {
       this.names = asMap(j.names);
       this.modalities = asMap(j.modalities);
       this.types = asMap(j.types);
+      this.limits = asMap(j.limits ?? []);
       if (typeof j.fetchedAt === 'string' && j.fetchedAt) this.fetchedAt = j.fetchedAt;
       console.log(`[usage] pricing cache loaded: ${this.byModel.size} models from ${this.cacheFile}`);
     } catch { /* 无缓存/损坏 → 冷启动 */ }
@@ -99,6 +101,7 @@ export class PricingStore {
         names: [...this.names],
         modalities: [...this.modalities],
         types: [...this.types],
+        limits: [...this.limits],
       }));
       renameSync(tmp, this.cacheFile);
     } catch (err) {
@@ -117,6 +120,7 @@ export class PricingStore {
       const mods = new Map();
       const types = new Map();
       const names = new Map();
+      const limits = new Map();
       // FAMILIES 跟踪的 provider + 计价专用补充 provider 直取原始 models：
       // 带 cost 的条目全收，不做版本/档次归类（deepseek-flash 等别名也是真实计价对象）。
       const provIds = new Set([...Object.values(FAMILIES).map((c) => c.modelsdev), ...EXTRA_PRICING_PROVIDERS]);
@@ -130,6 +134,14 @@ export class PricingStore {
           if (typeof info?.type === 'string' && info.type) types.set(mid, info.type);
           // 展示名全量收录（与类型同口径：无价条目也要能叫出名字）
           if (typeof info?.name === 'string' && info.name) names.set(mid, info.name);
+          // 上下文/输出上限（models.dev limit，$/元数据基线；带或不带价均可存在）
+          const lim = info?.limit;
+          if (Number.isFinite(lim?.context) || Number.isFinite(lim?.output)) {
+            limits.set(mid, {
+              ...(Number.isFinite(lim.context) ? { context: lim.context } : {}),
+              ...(Number.isFinite(lim.output) ? { output: lim.output } : {}),
+            });
+          }
           const cost = info?.cost ?? {};
           if (!cost.input && !cost.output) continue; // 无 token 计费信息（如按张计价的图像模型）
           flat.set(mid, {
@@ -144,6 +156,7 @@ export class PricingStore {
       this.modalities = mods;
       this.types = types;
       this.names = names;
+      this.limits = limits;
       this.fetchedAt = new Date().toISOString();
       this.lastError = null;
       if (this._retryTimer) { clearTimeout(this._retryTimer); this._retryTimer = null; }
@@ -206,6 +219,12 @@ export class PricingStore {
    *  imageGeneration.model 配置守卫（应为 'image'）。 */
   typeFor(model) {
     return this.types.get(model) ?? null;
+  }
+
+  /** 模型上下文/输出上限（models.dev limit）；未收录返回 null。
+   *  消费方：/v1/models 目录元数据（config.modelMeta.contextWindow/maxTokens 覆盖优先）。 */
+  limitsFor(model) {
+    return this.limits.get(model) ?? null;
   }
 }
 

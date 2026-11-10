@@ -358,6 +358,32 @@ export function validateConfig(raw, { source = 'config' } = {}) {
     }
   }
 
+  // 跨 provider 同名模型能力声明一致性：/v1/models 目录对外每个模型只有一份
+  // modalities 声明，分渠道不一致 = 配置错误，直接拒绝（同名模型跨渠道能力
+  // 本就应一致；visionRouting 已有同样纪律）。
+  {
+    const defsSeen = new Map(); // modelId → 首个声明的 modalities
+    for (const [idx, norm] of normalizedModels) {
+      for (const mid of norm.ids) {
+        const def = norm.defs[mid] ?? ['text'];
+        const prev = defsSeen.get(mid);
+        if (prev === undefined) defsSeen.set(mid, def);
+        else if (JSON.stringify(prev) !== JSON.stringify(def)) {
+          errors.push(`providers[${idx}].models: model "${mid}" modalities differ across providers (${JSON.stringify(prev)} vs ${JSON.stringify(def)}); /v1/models 目录无法表达分渠道能力`);
+        }
+      }
+    }
+  }
+
+  // modelMeta（可选）：按公开模型 id 的目录元数据本地覆盖 —— /v1/models 富化用
+  // （models.dev 基线，此处覆盖优先；x_pi 为客户端（如 pi 扩展）透传白名单块）。
+  const knownIds = new Set();
+  for (const norm of normalizedModels.values()) for (const mid of norm.ids) knownIds.add(mid);
+  for (const mid of (Array.isArray(raw.claude?.models) ? raw.claude.models : [])) {
+    if (typeof mid === 'string' && mid) knownIds.add(mid);
+  }
+  const modelMeta = normalizeModelMeta(raw.modelMeta, { knownIds, errors });
+
   const gateway = raw.gateway ?? {};
   const secretRef = /^env:[A-Z_][A-Z0-9_]*$/;
   if (gateway.adminKeyRef !== undefined && (typeof gateway.adminKeyRef !== 'string' || !secretRef.test(gateway.adminKeyRef))) errors.push('gateway.adminKeyRef: expected env:VARIABLE');
@@ -700,6 +726,7 @@ export function validateConfig(raw, { source = 'config' } = {}) {
       modelGuard,
     },
     pricing: normalizePricing(pricingRaw),
+    modelMeta,
     notify: {
       smtpUrl: raw.notify?.smtpUrl ?? null,
       from: raw.notify?.from ?? null,
@@ -722,6 +749,84 @@ function normalizePricing(raw) {
       input: num(p.input, 0), output: num(p.output, 0),
       cacheRead: num(p.cacheRead, 0), cacheWrite: num(p.cacheWrite, 0),
     };
+  }
+  return out;
+}
+
+/** modelMeta 归一化：仅收已声明的键，空条目报错；未知模型 id 报错。
+ *  x_pi 白名单：thinkingLevelMap（level → string|null 映射，透传给目录拉取端）。 */
+function normalizeModelMeta(raw, { knownIds, errors }) {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    errors.push('modelMeta: optional mapping of modelId -> {name?, contextWindow?, maxTokens?, reasoning?, input?, x_pi?}');
+    return {};
+  }
+  const out = {};
+  for (const [mid, c] of Object.entries(raw)) {
+    const where = `modelMeta[${mid}]`;
+    if (!c || typeof c !== 'object' || Array.isArray(c)) {
+      errors.push(`${where}: must be a mapping {name?, contextWindow?, maxTokens?, reasoning?, input?, x_pi?}`);
+      continue;
+    }
+    if (!knownIds.has(mid)) {
+      errors.push(`${where}: model "${mid}" is not declared by any provider (or claude.models)`);
+      continue;
+    }
+    const entry = {};
+    if (c.name !== undefined && c.name !== null) {
+      if (typeof c.name !== 'string' || !c.name) errors.push(`${where}.name: optional non-empty string`);
+      else entry.name = c.name;
+    }
+    for (const [k, min] of [['contextWindow', 1], ['maxTokens', 1]]) {
+      if (c[k] === undefined || c[k] === null) continue;
+      if (!Number.isInteger(c[k]) || c[k] < min) errors.push(`${where}.${k}: optional integer >= ${min}`);
+      else entry[k] = c[k];
+    }
+    if (c.reasoning !== undefined && c.reasoning !== null) {
+      if (typeof c.reasoning !== 'boolean') errors.push(`${where}.reasoning: optional boolean`);
+      else entry.reasoning = c.reasoning;
+    }
+    if (c.input !== undefined && c.input !== null) {
+      if (!Array.isArray(c.input) || !c.input.length || !c.input.every((x) => typeof x === 'string' && x)) {
+        errors.push(`${where}.input: optional non-empty list of modality strings (e.g. [text, image, pdf])`);
+      } else entry.input = [...c.input];
+    }
+    if (c.x_pi !== undefined && c.x_pi !== null) {
+      const x = c.x_pi;
+      if (!x || typeof x !== 'object' || Array.isArray(x)) {
+        errors.push(`${where}.x_pi: optional mapping {thinkingLevelMap, cost}`);
+      } else {
+        const tlm = x.thinkingLevelMap;
+        const cost = x.cost;
+        if (tlm === undefined && cost === undefined) {
+          errors.push(`${where}.x_pi: optional mapping {thinkingLevelMap, cost} (empty x_pi not allowed)`);
+        } else {
+          if (tlm !== undefined) {
+            if (typeof tlm !== 'object' || Array.isArray(tlm)
+              || !Object.values(tlm).every((v) => v === null || typeof v === 'string')) {
+              errors.push(`${where}.x_pi.thinkingLevelMap: mapping of level -> string|null`);
+            } else entry.x_pi = { ...(entry.x_pi ?? {}), thinkingLevelMap: { ...tlm } };
+          }
+          if (cost !== undefined) {
+            const bad = ['input', 'output'].some((k) => !Number.isFinite(cost[k]) || cost[k] < 0)
+              || Object.entries(cost).some(([k, v]) => !['input', 'output', 'cacheRead', 'cacheWrite'].includes(k) || !Number.isFinite(v) || v < 0);
+            if (bad) {
+              errors.push(`${where}.x_pi.cost: {input, output, cacheRead?, cacheWrite?} non-negative numbers ($/Mtok, pi 端展示口径)`);
+            } else {
+              entry.x_pi = {
+                ...(entry.x_pi ?? {}),
+                cost: {
+                  input: cost.input, output: cost.output,
+                  cacheRead: cost.cacheRead ?? 0, cacheWrite: cost.cacheWrite ?? 0,
+                },
+              };
+            }
+          }
+        }
+      }
+    }
+    if (!Object.keys(entry).length) errors.push(`${where}: empty entry`);
+    else out[mid] = entry;
   }
   return out;
 }
