@@ -14,7 +14,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  classifyModel, buildUniverse, priceOk, planChanges,
+  classifyModel, evergreenTier, buildUniverse, priceOk, planChanges,
   detectRetired, applyToConfig, ModelGuard, buildReport,
 } from '../src/ops/jobs/model-guard.js';
 import { EventLog } from '../src/events.js';
@@ -33,6 +33,18 @@ test('classifyModel: gpt/glm/deepseek 系列与 tier 解析', () => {
   assert.equal(classifyModel('deepseek-chat'), null);
   assert.equal(classifyModel('o3'), null);
   assert.equal(classifyModel('kimi-k2'), null);
+});
+
+test('evergreenTier: 官方稳定名 → 覆盖档位；版本化/未跟踪返回 null', () => {
+  // 2026-11-10 教训固化：deployed 里的 evergreen id 也算档位覆盖，
+  // 同档位版本化条目（v4-flash/v5-flash…）不再触发「发现新系列」
+  assert.deepEqual(evergreenTier('deepseek-flash'), { family: 'deepseek', tier: 'flash' });
+  assert.equal(evergreenTier('deepseek-chat'), null); // chat 非跟踪档位
+  assert.equal(evergreenTier('deepseek-reasoner'), null);
+  assert.equal(evergreenTier('deepseek-v4-pro'), null); // 版本化 → 走 classifyModel
+  assert.equal(evergreenTier('deepseek-v4.2-flash'), null);
+  assert.equal(evergreenTier('gpt-6-sol'), null); // 双捕获组家族无 evergreen
+  assert.equal(evergreenTier('o3'), null); // 未跟踪系列
 });
 
 test('buildUniverse: models.dev api.json → family 分桶（无计费条目剔除）', () => {
@@ -164,6 +176,36 @@ test('planChanges: 上游 family+tier 无部署对应 → notify_new_family；se
   assert.ok(types.every((t) => t === 'notify_new_family'));
   assert.ok(actions.some((a) => a.model === 'glm-6-air'));
   assert.ok(!actions.some((a) => a.model === 'glm-5.3'), 'seen 集合去重：已见过的不再报');
+});
+
+test('planChanges 回归: evergreen deepseek-flash 部署 → 同档位版本化条目不算「新系列」（2026-11-10 事故）', () => {
+  // 目录部署 evergreen deepseek-flash（=V4.1 Flash），models.dev 冒出弃用别名
+  // deepseek-v4-flash（=V4.0 Flash）：旧逻辑 classifyModel 对 evergreen 返回
+  // null，flash 档位被误判为未部署 → 报成「发现新系列」。
+  // 新逻辑：evergreen 覆盖 flash 档位，v4-flash（弃用）与 v5-flash（同名升级
+  // 由上游完成）都不报
+  const universe = universeWith({
+    deepseek: {
+      'deepseek-v4-flash': { family: 'deepseek', version: 4, tier: 'flash', status: 'deprecated', released: '2026-10-17', cost: { input: 0.03, output: 0.12 }, ctx: 1, maxout: 1 },
+      'deepseek-v5-flash': { family: 'deepseek', version: 5, tier: 'flash', cost: { input: 0.03, output: 0.12 }, ctx: 1, maxout: 1 },
+    },
+  });
+  const actions = planChanges(universe, { models: {} }, { threshold: 1.3, deployed: ['deepseek-flash', 'deepseek-v4-pro'] });
+  assert.deepEqual(actions.filter((a) => a.family === 'deepseek'), []);
+});
+
+test('planChanges 回归: 上游 deprecated 条目不作升级目标、不报新系列', () => {
+  // 无 evergreen 覆盖时同样要拦截：弃用别名既不是升级目标也不是发现
+  const universe = universeWith({
+    deepseek: {
+      'deepseek-v4-pro': { family: 'deepseek', version: 4, tier: 'pro', cost: { input: 0.28, output: 0.42 }, ctx: 1, maxout: 1 },
+      'deepseek-v5-pro': { family: 'deepseek', version: 5, tier: 'pro', status: 'deprecated', cost: { input: 0.28, output: 0.42 }, ctx: 1, maxout: 1 },
+      'deepseek-v5-flash': { family: 'deepseek', version: 5, tier: 'flash', status: 'deprecated', cost: { input: 0.03, output: 0.12 }, ctx: 1, maxout: 1 },
+    },
+  });
+  const state = { models: { deepseek: { 'deepseek-v4-pro': {} } } };
+  const actions = planChanges(universe, state, { threshold: 1.3, deployed: ['deepseek-v4-pro'] });
+  assert.deepEqual(actions, [], 'v5-pro 不作升级目标、v5-flash 不报新系列（均 deprecated）');
 });
 
 test('planChanges: 首跑 notify 沉默、replace 不沉默；retired 名单沉默升级候选', () => {

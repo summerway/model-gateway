@@ -87,6 +87,26 @@ export function classifyModel(modelId, families = FAMILIES) {
   return null;
 }
 
+/** evergreen id（无版本号官方稳定名）→ 其覆盖的 {family, tier}；非 evergreen 返回 null。
+ *  deepseek-flash → {deepseek, flash}：部署着 evergreen id 即代表该档位已覆盖，
+ *  同档位的版本化历史/新条目（如 v4-flash）不触发「发现新系列」——升级在同名下
+ *  由上游完成（2026-11-10 教训：网关部署 evergreen deepseek-flash=V4.1 Flash，
+ *  models.dev 里的弃用别名 deepseek-v4-flash 却被报成「发现新系列」，理由是
+ *  classifyModel 对 evergreen 返回 null，flash 档位被误判为未部署）。 */
+export function evergreenTier(modelId, families = FAMILIES) {
+  for (const [fam, cfg] of Object.entries(families)) {
+    const m = cfg.pattern.exec(modelId);
+    if (!m) continue;
+    const groups = m.slice(1).filter((g) => g !== undefined && g !== '');
+    if (groups.length !== 1) continue; // 双捕获组（版本+tier）不是 evergreen
+    const [g0] = groups;
+    if (/^[\d.]+$/.test(g0) || cfg.splitGroup?.test(g0)) continue; // 有版本号：走 classifyModel
+    const tier = cfg.tiers[g0];
+    if (tier !== undefined) return { family: fam, tier };
+  }
+  return null;
+}
+
 /** models.dev api.json → {family: {model_id: info}}（价格单位 美元/百万 Token）。 */
 export function buildUniverse(apiJson, families = FAMILIES) {
   const out = {};
@@ -162,13 +182,15 @@ export function planChanges(universe, state, { threshold = DEFAULT_THRESHOLD, de
     const cur = groups.get(key);
     if (!cur || cls.version > cur.cls.version) groups.set(key, { id, cls });
   }
-
   // ── replace / parallel：遍历目录，找上游同 family 同 tier 最高版本升级候选 ──
+  // 上游已弃用条目（status: deprecated，如 models.dev 把 deepseek-v4-flash 标成
+  // v4.1-flash 的弃用别名）不作为升级目标——升到一个上游已退役的 id 毫无意义
   for (const { id: old, cls } of groups.values()) {
     const upstream = Object.entries(universe[cls.family] ?? {})
       .filter(([mid, info]) =>
         info.tier === cls.tier
         && info.version > cls.version
+        && info.status !== 'deprecated'
         && !retiredKnown.has(mid) && !retiredKnown.has(`${cls.family}/${mid}`))
       .map(([mid, info]) => ({ mid, info }));
     if (upstream.length === 0) continue;
@@ -187,12 +209,21 @@ export function planChanges(universe, state, { threshold = DEFAULT_THRESHOLD, de
   }
 
   // ── notify_new_family：上游 family+tier 无部署对应，且未见过（报告一次）──
+  // evergreen id（classifyModel 为 null 但 evergreenTier 命中，如 deepseek-flash）
+  // 视为该档位已部署：同名升级由上游完成，同档位版本化条目不是「新系列」。
+  // deprecated 条目同理不报——弃用别名不是发现（2026-11-10 deepseek-v4-flash 事故）。
   const deployedTiers = new Set(groups.keys());
   const deployedSet = new Set(deployed);
+  for (const id of deployedSet) {
+    if (classifyModel(id)) continue;
+    const eg = evergreenTier(id);
+    if (eg) deployedTiers.add(`${eg.family}|${eg.tier}`);
+  }
   for (const [fam, models] of Object.entries(universe)) {
     const famSeen = snap[fam] ?? {};
     for (const [mid, info] of Object.entries(models)) {
       if (deployedSet.has(mid)) continue;
+      if (info.status === 'deprecated') continue;
       if (retiredKnown.has(mid) || retiredKnown.has(`${fam}/${mid}`)) continue;
       if (mid in famSeen) continue;
       if (deployedTiers.has(`${fam}|${info.tier}`)) continue; // 同 family 同 tier 已部署 → 非新系列
