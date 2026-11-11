@@ -42,8 +42,11 @@ import { sendMail } from '../notify.js';
 export const MODELS_DEV_URL = 'https://models.dev/api.json';
 export const DEFAULT_THRESHOLD = 1.3;
 
-// 跟踪的模型系列：family → 品牌匹配 + 定位键（与 python 版 FAMILIES 对齐）
+// 跟踪的模型系列：family → 品牌匹配 + 定位键（gpt/glm/deepseek 与 python 版 FAMILIES 对齐；
+// claude 2026-11-11 补入 —— 2026-11-09 发布 claude-fable-5-2 无任何报告：claude 长期
+// 只做用量折价不进 FAMILIES，但配置节已有展示位 models 列表，新系列/升级同样该出建议）
 // modelsdev: models.dev API 的 provider 名；pattern 捕获组 1=版本、2=tier 变体
+//（tierFirst 系列 capture 顺序相反：1=tier、2=版本）
 export const FAMILIES = {
   gpt: {
     modelsdev: 'openai',
@@ -62,6 +65,13 @@ export const FAMILIES = {
     // 单捕获组家族：v4-pro / v4-flash → 版本与档次分离
     splitGroup: /^v([\d.]+)-(pro|flash)$/,
   },
+  claude: {
+    modelsdev: 'anthropic',
+    // claude-<tier>-<版本>（版本分隔符 '-'：5-2 → 5.2）；尾部 8 位日期为同版快照别名
+    pattern: /^claude-(opus|sonnet|haiku|fable)-(\d+(?:-\d+)?)(?:-\d{8})?$/,
+    tiers: { opus: 'opus', sonnet: 'sonnet', haiku: 'haiku', fable: 'fable' },
+    tierFirst: true,
+  },
 };
 
 /** 模型 id → {family, version, tier}；未跟踪系列/变体返回 null。 */
@@ -73,10 +83,12 @@ export function classifyModel(modelId, families = FAMILIES) {
     if (groups.length === 0) continue;
     let version = groups[0];
     let tname = groups.length > 1 ? groups[1] : '';
+    if (cfg.tierFirst) { tname = groups[0]; version = groups.length > 1 ? groups[1] : ''; }
     if (cfg.splitGroup && groups.length === 1) {
       const vm = cfg.splitGroup.exec(groups[0]);
       if (vm) [, version, tname] = vm;
     }
+    version = version.replace(/-/g, '.'); // claude 版本分隔符是 '-'（fable-5-2 → 5.2）；其余 family 版本不含 '-'
     if (!/^[\d.]+$/.test(version)) continue; // 官方稳定名（deepseek-flash 等 evergreen id）无版本号，
     // 不参与版本阶梯比对：升级在同名下由上游完成，目录无需变更；
     // 其退役检测由 detectRetired 按官方 /models 全量比对覆盖
@@ -194,7 +206,10 @@ export function planChanges(universe, state, { threshold = DEFAULT_THRESHOLD, de
         && !retiredKnown.has(mid) && !retiredKnown.has(`${cls.family}/${mid}`))
       .map(([mid, info]) => ({ mid, info }));
     if (upstream.length === 0) continue;
-    const { mid: newId, info } = upstream.reduce((a, b) => (a.info.version >= b.info.version ? a : b));
+    // 同版本并列（如 claude-fable-5-2 与带日期别名 claude-fable-5-2-20261109）取更短 id：
+    // 正式名优先，快照别名不作升级目标
+    const { mid: newId, info } = upstream.reduce((a, b) => (a.info.version > b.info.version
+      || (a.info.version === b.info.version && a.mid.length <= b.mid.length)) ? a : b);
     // 旧价格：上游目录优先，state 快照兜底；两处都无 → 无法比价 → parallel
     const oldInfo = universe[cls.family]?.[old] ?? snap[cls.family]?.[old] ?? null;
     let action;
@@ -347,6 +362,10 @@ export async function applyToConfig({ actions, retired, providers, configPath })
         if (m?.id === action.old) return { ...m, id: action.new }; // 结构化条目：换 id 保留其余字段
         return m;
       });
+    }
+    // claude 监控节（展示位列表，string 形态）：同语义换 id
+    if (action.family === 'claude' && Array.isArray(cfg.claude?.models)) {
+      cfg.claude.models = cfg.claude.models.map((m) => (m === action.old ? action.new : m));
     }
   }
   for (const r of retired) {
@@ -522,10 +541,12 @@ export class ModelGuard {
     const universe = await this.discover();
     if (this.discoveryOk === false) return { report:'模型目录暂时不可用，保留原待办与配置。', actions:[], retired:[], applied:[] };
     this.universe = universe;
-    let actions = planChanges(universe, this.inbox ? { ...state, models:{ gpt:{},glm:{},deepseek:{} } } : state, { threshold: this.cfg.threshold, deployed: this.deployedModels() });
+    // Inbox 模式清空「已见过」基线：发现项由 Inbox 按 id 幂等去重（dismiss 后不再复活）
+    const seenReset = () => Object.fromEntries(Object.keys(FAMILIES).map((f) => [f, {}]));
+    let actions = planChanges(universe, this.inbox ? { ...state, models: seenReset() } : state, { threshold: this.cfg.threshold, deployed: this.deployedModels() });
     if (this.inbox) {
       state.retired = [...new Set([...(state.retired ?? []),...this.inbox.items.filter(i => i.status === 'removed').map(i => `${i.family}/${i.model}`)])];
-      actions = (this.providers ?? []).flatMap(p => planChanges(universe,{ ...state,models:{gpt:{},glm:{},deepseek:{}} },{threshold:this.cfg.threshold,deployed:p.models.map(m => typeof m === 'string' ? m : m.id)}).map(a => ({...a,providerId:p.id})));
+      actions = (this.providers ?? []).flatMap(p => planChanges(universe,{ ...state,models:seenReset() },{threshold:this.cfg.threshold,deployed:p.models.map(m => typeof m === 'string' ? m : m.id)}).map(a => ({...a,providerId:p.id})));
     }
     const retiredKnown = [...(state.retired ?? [])];
     const retired = await detectRetired({ providers: this.providers, universe, fetchImpl: this.fetchFn, events: this.events, retiredKnown });
@@ -551,8 +572,8 @@ export class ModelGuard {
         candidates.push({ kind:'upgrade',providerId:p.id,family:a.family,old:a.old ?? null,model:a.new ?? a.model,info:a.info,oldinfo:a.oldinfo ?? null,...(ref ? { ref, refinfo } : {}),reason:a.reason ?? (a.type === 'parallel' ? '价格涨幅需要评估' : a.old ? '发现同系列新版本' : '发现新系列') });
       }
       for (const r of retired) candidates.push({kind:'retire',providerId:r.providerId,family:r.family,old:r.model,model:r.model,reason:'疑似退役，需人工确认',evidence:r.evidence});
-      // 新系列只保留同档次最高版本，避免把旧历史版本当作全新选择。
-      const latest = candidates.filter(c => c.old || !candidates.some(other => !other.old && other.providerId === c.providerId && other.info?.tier === c.info?.tier && other.info?.version > c.info?.version));
+      // 新系列只保留同档次最高版本；同版本多别名（正式名/日期快照）取更短正式名，与 upgradePick 口径一致。
+      const latest = candidates.filter(c => c.old || !candidates.some(other => !other.old && other.providerId === c.providerId && other.info?.tier === c.info?.tier && (other.info?.version > c.info?.version || (other.info?.version === c.info?.version && String(other.model ?? '').length < String(c.model ?? '').length))));
       await this.inbox.reconcile(latest);
     }
     let applied = [];
@@ -642,7 +663,7 @@ export class ModelGuard {
     } catch (e) {
       this.discoveryOk = false;
       this.events?.record('model_guard_error', { stage: 'discover', error: String(e?.message ?? e) });
-      return { gpt: {}, glm: {}, deepseek: {} };
+      return Object.fromEntries(Object.keys(FAMILIES).map((f) => [f, {}]));
     }
     return buildUniverse(apiJson);
   }

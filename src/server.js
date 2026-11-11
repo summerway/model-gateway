@@ -43,20 +43,23 @@ if (auth.mode === 'legacy') events.record('security_legacy_ip_trust', { hint: '�
 // 用量同步与 dashboard 展示，不进 catalog.providers —— 路由与 /v1/chat/completions
 // 寻址零改动（fallbackModelMap 为空，任何模型链都不会命中它）。monitor: true
 // 标记监控位：models 仅作展示（卡片展开 + /v1/models routable:false），无调用链。
-const monitorProviders = config.claude
+// models 列表同时作为 model-guard 的部署基线（2026-11-11 起纳入 claude 家族：
+// 新系列/升级建议进 Inbox，落地只改本节展示位列表）。
+const claudeMonitorProvider = (cfg) => (cfg.claude
   ? [{
       id: 'claude',
       type: 'claude',
       monitor: true,
-      displayName: config.claude.displayName,
-      badge: config.claude.badge,
-      credentialFile: config.claude.credentialFile,
-      models: [...(config.claude.models ?? [])],
+      displayName: cfg.claude.displayName,
+      badge: cfg.claude.badge,
+      credentialFile: cfg.claude.credentialFile,
+      models: [...(cfg.claude.models ?? [])],
       modelDefs: {},
       visionRouting: {},
       fallbackModelMap: {},
     }]
-  : [];
+  : []);
+const monitorProviders = claudeMonitorProvider(config);
 const monitored = [...config.providers, ...monitorProviders];
 
 // 用量统计：请求级记录（usage.jsonl，35 天保留）+ 定价（models.dev + config.pricing 覆盖）
@@ -166,7 +169,8 @@ const inbox = new ModelInbox({
 if (inbox.loadError) events.record('model_inbox_error',{stage:'load',message:'收件箱状态无法读取，管理操作已禁用；模型代理保持运行'});
 const modelGuard = new ModelGuard({
   inbox,
-  providers: config.providers,
+  // 含 claude 监控伪 provider：展示位列表同样是升级守护的部署基线（dryRun/Inbox 语义不变）
+  providers: [...config.providers, ...monitorProviders],
   jobs: config.jobs,
   configPath,
   statePath: modelGuardStatePath,
@@ -193,8 +197,9 @@ function reloadCatalog() {
     catalog.providers = fresh.providers;
     catalog.modelMeta = fresh.modelMeta;
     // ModelGuard 持有的旧数组引用同步刷新（catalog.providers 被重新赋值后旧引用
-    // 会与实际目录脱钩，导致后续 runOnce 的 deployed 基线陈旧）
-    modelGuard.providers = fresh.providers;
+    // 会与实际目录脱钩，导致后续 runOnce 的 deployed 基线陈旧；claude 展示位
+    // 列表落地后同样在此重建）
+    modelGuard.providers = [...fresh.providers, ...claudeMonitorProvider(fresh)];
     console.log('[model-gateway] catalog reloaded (model-guard applied changes)');
     return true;
   } catch (e) {

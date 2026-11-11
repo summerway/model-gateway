@@ -669,3 +669,110 @@ test('buildReport: 报告文本含替换/并行/新系列/退役段落', () => {
   assert.match(report, /\[疑似退役\] glm\/glm-4.7/);
   assert.match(report, /已应用/);
 });
+
+// ── claude 家族（2026-11-11 补入：claude-fable-5-2 发布无报告的修复）──
+
+test('classifyModel: claude 系列 — tier 在前、版本分隔符 -、日期别名同版', () => {
+  assert.deepEqual(classifyModel('claude-opus-5-5'), { family: 'claude', version: 5.5, tier: 'opus' });
+  assert.deepEqual(classifyModel('claude-sonnet-5'), { family: 'claude', version: 5, tier: 'sonnet' });
+  assert.deepEqual(classifyModel('claude-fable-5-2'), { family: 'claude', version: 5.2, tier: 'fable' });
+  assert.deepEqual(classifyModel('claude-opus-4-5-20251101'), { family: 'claude', version: 4.5, tier: 'opus' }); // 同版快照别名
+  assert.equal(classifyModel('claude-fable'), null); // 无版本号
+  assert.equal(classifyModel('claude-3-7-sonnet'), null); // 旧命名（版本在前）不跟踪
+});
+
+test('buildUniverse: anthropic → claude 分桶；无计费条目剔除', () => {
+  const u = buildUniverse({ anthropic: { models: {
+    'claude-opus-5-5': { cost: { input: 4, output: 20 }, limit: { context: 200000, output: 64000 } },
+    'claude-fable-5-2': { cost: { input: 8, output: 40 } },
+    'claude-fable-5-2-20261109': { cost: { input: 8, output: 40 } }, // 同版日期别名：保留，决策层择优
+    'claude-fable': { cost: {} }, // 无计费 → 剔除
+  } } });
+  assert.deepEqual(Object.keys(u.claude).sort(), ['claude-fable-5-2', 'claude-fable-5-2-20261109', 'claude-opus-5-5']);
+  assert.equal(u.claude['claude-fable-5-2'].tier, 'fable');
+  assert.equal(u.claude['claude-opus-5-5'].ctx, 200000);
+});
+
+test('planChanges: claude 新 tier（fable）→ notify_new_family；已见去重只报一次', () => {
+  const fable = (v, input, output) => ({ family: 'claude', version: v, tier: 'fable', cost: { input, output, cacheRead: 0, cacheWrite: 0 }, ctx: null, maxout: null });
+  const universe = { claude: {
+    'claude-fable-5': fable(5, 10, 50),
+    'claude-fable-5-1': fable(5.1, 10, 50),
+    'claude-fable-5-2': fable(5.2, 8, 40),
+  } };
+  const deployed = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
+  const a1 = planChanges(universe, { models: { claude: {} } }, { threshold: 1.3, deployed });
+  assert.deepEqual(a1.map((a) => a.type), ['notify_new_family', 'notify_new_family', 'notify_new_family']);
+  assert.ok(a1.every((a) => a.family === 'claude'));
+  const a2 = planChanges(universe, { models: { claude: { ...universe.claude } } }, { threshold: 1.3, deployed });
+  assert.equal(a2.filter((a) => a.type === 'notify_new_family').length, 0);
+});
+
+test('planChanges: claude 同版正式名/日期别名并列 → 升级目标取更短正式名', () => {
+  const universe = { claude: {
+    'claude-fable-5-1': { family: 'claude', version: 5.1, tier: 'fable', cost: { input: 10, output: 50, cacheRead: 0, cacheWrite: 0 } },
+    'claude-fable-5-2': { family: 'claude', version: 5.2, tier: 'fable', cost: { input: 8, output: 40, cacheRead: 0, cacheWrite: 0 } },
+    'claude-fable-5-2-20261109': { family: 'claude', version: 5.2, tier: 'fable', cost: { input: 8, output: 40, cacheRead: 0, cacheWrite: 0 } },
+  } };
+  const actions = planChanges(universe, {}, { threshold: 1.3, deployed: ['claude-fable-5-1'] });
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].type, 'replace'); // 8/40 ≤ 10/50 × 1.3
+  assert.equal(actions[0].new, 'claude-fable-5-2');
+});
+
+test('applyToConfig: claude 监控节 JSON — replace 换展示位 id（providers 不受影响）', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-claude-'));
+  const cfgPath = path.join(dir, 'config.json');
+  await fs.writeFile(cfgPath, JSON.stringify({
+    gateway: { keys: ['k'] },
+    claude: { enabled: false, models: ['claude-fable-5-1'] },
+    providers: [{ id: 'codex', type: 'codex', models: ['gpt-6-sol'] }],
+  }, null, 2));
+  await applyToConfig({
+    actions: [{ type: 'replace', family: 'claude', old: 'claude-fable-5-1', new: 'claude-fable-5-2' }],
+    retired: [],
+    configPath: cfgPath,
+  });
+  const after = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
+  assert.deepEqual(after.claude.models, ['claude-fable-5-2']);
+  assert.deepEqual(after.providers[0].models, ['gpt-6-sol']);
+});
+
+test('ModelGuard: claude 监控伪 provider — 新 tier 出现在建议里，零外呼探测', async () => {
+  const providers = [
+    ...guardProviders(),
+    { id: 'claude', type: 'claude', monitor: true, models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'] },
+  ];
+  const { cfgPath } = await makeConfigDir({
+    providers,
+    baselineState: { models: {
+      gpt: { 'gpt-6-sol': {} }, glm: { 'glm-5.3': {} }, deepseek: { 'deepseek-v4-pro': {} },
+      claude: { 'claude-opus-5-5': {}, 'claude-sonnet-5-5': {}, 'claude-haiku-5-5': {} },
+    } },
+  });
+  const events = new EventLog(50);
+  const guard = new ModelGuard({
+    providers, jobs: { modelGuard: { enabled: true, dryRun: true } },
+    configPath: cfgPath, events,
+    fetch: async () => { throw new Error('no network expected: claude is probe-exempt'); },
+  });
+  guard.discover = async () => ({
+    gpt: {}, glm: {}, deepseek: {},
+    claude: {
+      'claude-opus-5-5': { family: 'claude', version: 5.5, tier: 'opus', cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 } },
+      'claude-sonnet-5-5': { family: 'claude', version: 5.5, tier: 'sonnet', cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 } },
+      'claude-haiku-5-5': { family: 'claude', version: 5.5, tier: 'haiku', cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 } },
+      'claude-fable-5': { family: 'claude', version: 5, tier: 'fable', cost: { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 } },
+      'claude-fable-5-1': { family: 'claude', version: 5.1, tier: 'fable', cost: { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 } },
+      'claude-fable-5-2': { family: 'claude', version: 5.2, tier: 'fable', cost: { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 } },
+    },
+  });
+  const r = await guard.runOnce();
+  const newFamily = r.actions.filter((a) => a.type === 'notify_new_family');
+  assert.equal(newFamily.length, 3); // fable 5 / 5-1 / 5-2 全新 tier，各自报告
+  assert.ok(newFamily.every((a) => a.family === 'claude'));
+  assert.match(r.report, /\[发现新型号\] claude: claude-fable-5-2/);
+  // 已部署三档已是最高版：无升级/退役动作，claude 不产生任何探测请求
+  assert.equal(r.actions.filter((a) => a.type !== 'notify_new_family').length, 0);
+  assert.equal(r.retired.length, 0);
+});

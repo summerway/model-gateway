@@ -178,8 +178,10 @@ providers:
 #   badge: Pro                                             # 卡片徽标（可选）
 #   models:                                               # 展示位模型（可选）：dashboard 卡片展开
 #     - claude-opus-5-5                                    # + /v1/models routable:false 露出；
-#     - claude-sonnet-5-5                                  # 无调用链，不影响路由
-#     - claude-haiku-5-5
+#     - claude-sonnet-5-5                                  # 无调用链，不影响路由。列表同时是
+#     - claude-haiku-5-5                                   # model-guard 部署基线：新系列/升级
+#                                                          # 建议（如 fable）进 Inbox，人工确认后
+#                                                          # 只改本节展示位
 
 # 设备 / agent / 端点注册表（可选）：只读 skills 仓 distribution.json（v2：agents / devices / endpoints）。
 # endpoint id 与 gateway.keys[].app 对应，keys[].device 与 devices 的 id 对应；不一致记

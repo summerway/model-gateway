@@ -73,6 +73,38 @@ test('production guard with Inbox never auto-applies even with dryRun false',asy
 test('Inbox upgrade discovery evaluates each provider independently',async t=>{
  const box=inbox(t),providers=[{id:'lower',type:'codex',models:['gpt-6-sol']},{id:'latest',type:'codex',models:['gpt-7-sol']}];const guard=new ModelGuard({providers,configPath:box.configPath,statePath:join(dirnameFile(box.file),'guard-per-provider.json'),inbox:box});guard.discover=async()=>({gpt:{'gpt-7-sol':{tier:'sol',version:7,cost:{input:1,output:1}}},glm:{},deepseek:{}});await guard.runOnce();assert.deepEqual(box.items.map(i=>i.providerId),['lower']);
 });
+test('claude display-list suggestions land in the claude section (JSON)',async t=>{
+ const box=inbox(t,{onChange:()=>true});writeFileSync(box.configPath,JSON.stringify({...config(),claude:{enabled:false,models:['claude-opus-5-5']}}));
+ const cand={kind:'upgrade',providerId:'claude',family:'claude',old:null,model:'claude-fable-5-2',info:{cost:{input:8,output:40}}};
+ await box.reconcile([cand]);const id=box.items[0].id;
+ const pv=box.preview(id,'add');assert.deepEqual(pv.before,['claude-opus-5-5']);assert.deepEqual(pv.after,['claude-opus-5-5','claude-fable-5-2']);
+ await box.apply(pv.token);assert.deepEqual(JSON.parse(readFileSync(box.configPath)).claude.models,['claude-opus-5-5','claude-fable-5-2']);
+ assert.deepEqual(JSON.parse(readFileSync(box.configPath)).providers[0].models,['m'],'providers untouched');
+ const box2=inbox(t,{onChange:()=>true});writeFileSync(box2.configPath,JSON.stringify({...config(),claude:{enabled:false,models:['claude-opus-5-5']}}));
+ await box2.reconcile([{...cand,old:'claude-opus-5-5'}]);await box2.apply(box2.preview(box2.items[0].id,'replace').token);
+ assert.deepEqual(JSON.parse(readFileSync(box2.configPath)).claude.models,['claude-fable-5-2']);
+});
+test('claude YAML display list edit is scoped and comment-safe',()=>{
+ const raw='jobs:\n  activate:\n    enabled: false\ngateway:\n  keys:\n    - env:TEST_GATEWAY_KEY\nclaude:\n  enabled: false\n  models:\n    - claude-opus-5-5 # display slot\nproviders:\n  - id: p\n    type: openai\n    baseUrl: https://example.com/v1/chat/completions\n    apiKeyRef: env:TEST_UPSTREAM_KEY\n    models:\n      - m\n';
+ const add=editModels(raw,{kind:'upgrade',providerId:'claude',family:'claude',model:'claude-fable-5-2',info:{}},'add');
+ assert.match(add,/claude-opus-5-5 # display slot/);assert.match(add,/- claude-fable-5-2/);assert.doesNotMatch(add,/- claude-fable-5-2-2026/);
+ const rep=editModels(add,{kind:'upgrade',providerId:'claude',family:'claude',old:'claude-opus-5-5',model:'claude-sonnet-6',info:{}},'replace');
+ assert.match(rep,/- claude-sonnet-6 # display slot/);assert.ok(!rep.includes('claude-opus-5-5'));
+ const rawNoList='jobs:\n  activate:\n    enabled: false\ngateway:\n  keys:\n    - env:TEST_GATEWAY_KEY\nclaude:\n  enabled: false\nproviders:\n  - id: p\n    type: openai\n    baseUrl: https://example.com/v1/chat/completions\n    apiKeyRef: env:TEST_UPSTREAM_KEY\n    models:\n      - m\n';
+ const created=editModels(rawNoList,{kind:'upgrade',providerId:'claude',family:'claude',model:'claude-fable-5-2',info:{}},'add');
+ assert.match(created,/claude:\n  models:\n    - claude-fable-5-2\n  enabled: false/);
+});
+test('guard claude suggestion flows into Inbox with providerId claude and ref',async t=>{
+ const box=inbox(t);writeFileSync(box.configPath,JSON.stringify({...config(),providers:[{id:'p',type:'codex',models:['gpt-6-sol']}],claude:{enabled:false,models:['claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5']}}));
+ const claude={id:'claude',type:'claude',monitor:true,models:['claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5']};
+ const guard=new ModelGuard({providers:[{id:'p',type:'codex',models:['gpt-6-sol']},claude],jobs:{dryRun:false},configPath:box.configPath,statePath:join(dirnameFile(box.file),'guard-claude.json'),inbox:box});
+ guard.discover=async()=>({gpt:{},glm:{},deepseek:{},claude:{'claude-opus-5-5':{family:'claude',version:5.5,tier:'opus',cost:{input:4,output:20}},'claude-fable-5':{family:'claude',version:5,tier:'fable',cost:{input:10,output:50}},'claude-fable-5-2':{family:'claude',version:5.2,tier:'fable',cost:{input:8,output:40}},'claude-fable-5-2-20261109':{family:'claude',version:5.2,tier:'fable',cost:{input:8,output:40}}}});
+ await guard.runOnce();
+ const items=box.items.filter(i=>i.providerId==='claude');assert.equal(items.length,1);
+ assert.equal(items[0].model,'claude-fable-5-2'); // latest 过滤：同档取最高版，同版取短正式名（日期别名去重）
+ assert.equal(items[0].ref,'claude-opus-5-5');assert.ok(items[0].refinfo,'refinfo from universe for compare card');
+ assert.equal(box.snapshot().pending,1);
+});
 function dirnameFile(file){return file.slice(0,file.lastIndexOf('/'));}
 
 const now=Date.parse('2026-10-28T08:00:00Z');

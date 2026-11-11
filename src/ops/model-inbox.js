@@ -16,14 +16,19 @@ export class InboxError extends Error {
 }
 
 /** Only the selected provider's models block is edited; unknown YAML forms fail closed.
+/** Only the selected provider's models block is edited; unknown YAML forms fail closed.
  *  replace 的替换目标：item.old（升级）或新系列参照 —— 优先 item.ref（guard 附带，与
  *  对比表 refinfo 同源；deepseek 等渠道首个非 monitor 模型是 evergreen id 时，两者
  *  会分叉：表头若显示 evergreen 而数据列是 ref 模型，用户会误读能力口径）；无 ref
- *  或 ref 不在目录时回落同渠道第一个非 monitor 模型（与控制台参照口径一致）。 */
+ *  或 ref 不在目录时回落同渠道第一个非 monitor 模型（与控制台参照口径一致）。
+ *  providerId 'claude' 特指监控节（config.claude.models 展示位列表，可选）：同样的
+ *  add/replace/remove 语义，落地只改展示位、不碰路由目录。 */
 export function editModels(text, item, action) {
   const raw = parse(text);
-  const provider = raw.providers?.find(p => p.id === item.providerId);
-  if (!provider) throw new InboxError('目标渠道已不存在，请重新巡检');
+  const isClaude = item.providerId === 'claude';
+  const provider = isClaude ? raw.claude : raw.providers?.find(p => p.id === item.providerId);
+  if (!provider) throw new InboxError(isClaude ? 'claude 监控节已不存在，请重新巡检' : '目标渠道已不存在，请重新巡检');
+  provider.models ??= []; // claude.models 可选：落地动作按需创建（providers 路径必有）
   const ranked = provider.models.filter(m => !m.monitor).map(mid).filter(id => id !== item.model);
   const oldId = item.old
     ?? (action === 'replace' ? (ranked.includes(item.ref) ? item.ref : ranked[0]) : undefined);
@@ -31,12 +36,13 @@ export function editModels(text, item, action) {
   const ids = provider.models.map(mid);
   if (action !== 'add' && !ids.includes(oldId)) throw new InboxError('当前模型已改变，请重新巡检');
   if (action !== 'remove' && ids.includes(item.model)) throw new InboxError('候选模型已在目录中');
-  if (action !== 'add' && (raw.imageGeneration?.model === oldId || raw.providers.some(p => Object.entries(p.fallbackModelMap ?? {}).some(([k,v]) => k === oldId || v === oldId)))) {
+  if (action !== 'add' && (raw.imageGeneration?.model === oldId || (raw.providers ?? []).some(p => Object.entries(p.fallbackModelMap ?? {}).some(([k,v]) => k === oldId || v === oldId)))) {
     throw new InboxError('旧模型仍被默认模型或备用映射引用，请先处理关联配置');
   }
   provider.models = action === 'add' ? [...provider.models, item.model] : provider.models.flatMap(m => mid(m) !== oldId ? [m] : action === 'remove' ? [] : [typeof m === 'string' ? item.model : { ...m, id: item.model }]);
   validateConfig(raw);
   try { JSON.parse(text); return JSON.stringify(raw, null, 2) + '\n'; } catch {}
+  if (item.providerId === 'claude') return editClaudeYaml(text, item, action, oldId);
   const lines = text.split('\n');
   const start = lines.findIndex(l => /^providers:\s*(?:#.*)?$/.test(l));
   if (start < 0) throw new InboxError('此 YAML 结构不支持安全编辑，请手动修改');
@@ -70,6 +76,38 @@ export function editModels(text, item, action) {
   const result = lines.join('\n');
   validateConfig(parse(result));
   if (JSON.stringify(parse(result).providers) !== JSON.stringify(raw.providers)) throw new InboxError('安全编辑校验失败');
+  return result;
+}
+
+/** claude 监控节 YAML 安全编辑：只动 claude.models 多行列表（简单 string 条目，
+ *  2 空格缩进约定）。models 键缺失时仅允许 add —— 在节头插入，其余动作 fail closed。 */
+function editClaudeYaml(text, item, action, oldId) {
+  const lines = text.split('\n');
+  const head = lines.findIndex(l => /^claude:\s*(?:#.*)?$/.test(l));
+  if (head < 0) throw new InboxError('此 YAML 结构不支持安全编辑，请手动修改');
+  let end = lines.findIndex((l, i) => i > head && /^\S/.test(l) && !l.startsWith('#'));
+  if (end < 0) end = lines.length;
+  const key = lines.findIndex((l, i) => i > head && i < end && /^ {2}models:\s*(?:#.*)?$/.test(l));
+  if (key < 0) {
+    if (action !== 'add') throw new InboxError('当前模型已改变，请重新巡检');
+    lines.splice(head + 1, 0, '  models:', `    - ${item.model}`);
+  } else {
+    let stop = key + 1;
+    while (stop < end && (!lines[stop].trim() || lines[stop].trim().startsWith('#') || lines[stop].search(/\S/) > 2)) stop++;
+    const entries = [];
+    for (let i = key + 1; i < stop; i++) if (/^ {4}- /.test(lines[i])) entries.push(i);
+    const original = parse(text).claude?.models ?? [];
+    if (entries.length !== original.length) throw new InboxError('模型列表缩进不受支持，请手动修改');
+    if (action === 'add') lines.splice(stop, 0, `    - ${item.model}`);
+    else {
+      const index = original.findIndex(m => mid(m) === oldId);
+      if (index < 0 || !entries[index]) throw new InboxError('当前模型已改变，请重新巡检');
+      if (action === 'remove') lines.splice(entries[index], (entries[index + 1] ?? stop) - entries[index]);
+      else lines[entries[index]] = lines[entries[index]].replace(/^(\s*-\s*(?:id:\s*)?)(?:"[^"]*"|'[^']*'|[^#]*?)(\s*(?:#.*)?)$/, (_, prefix, suffix) => prefix + item.model + suffix);
+    }
+  }
+  const result = lines.join('\n');
+  validateConfig(parse(result));
   return result;
 }
 
@@ -154,8 +192,9 @@ export class ModelInbox {
     if (this.previews.size >= 64) this.previews.delete(this.previews.keys().next().value);
     const metadata = this.metadataFor ? {old:this.metadataFor(item.old),model:this.metadataFor(item.model)} : null;
     this.previews.set(token,{ id,action,before:hash(before),after,expires:this.now()+600000, candidate:fingerprint(item),metadata:JSON.stringify(metadata) });
-    const oldModels = parse(before).providers.find(p => p.id === item.providerId)?.models.map(mid);
-    const newModels = parse(after).providers.find(p => p.id === item.providerId)?.models.map(mid);
+    const listAt = t => { const c = parse(t); return (item.providerId === 'claude' ? c.claude?.models : c.providers?.find(p => p.id === item.providerId)?.models)?.map(mid); };
+    const oldModels = listAt(before);
+    const newModels = listAt(after);
     return { token, providerId:item.providerId, action, before:oldModels, after:newModels,prices:{old:metadata?.old?.cost ?? item.oldinfo?.cost ?? null,model:metadata?.model?.cost ?? item.info?.cost ?? null} };
   }
   async apply(token) {

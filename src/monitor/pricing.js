@@ -6,8 +6,9 @@
 // 按张计价、无 token 价格，属于「非 token 计费」而非「缺定价」，两者都不在
 // 代码里硬编码。模型名称与属性的单一权威 = models.dev（AGENTS.md 约定），
 // 无效名称的校验/过滤见 router.js pricingMissing。
-// claude 只做用量折价（Claude Code 会话日志同步的记录），不参与 model-guard
-// 版本阶梯比对，故不进 FAMILIES、在此单列数据源。
+// claude 只做用量折价（Claude Code 会话日志同步的记录）；2026-11-11 起其展示位
+// 列表也进 model-guard 升级守护（FAMILIES 含 claude），此处的 anthropic 补充
+// provider 保留 —— 计价/名称/能力查询与升级守护各自独立取数，互不依赖。
 // 成本在查询时计算（不落盘），定价更新对历史记录追溯生效。
 // 价格单位 $/Mtok（与 models.dev / config.pricing 一致）。
 

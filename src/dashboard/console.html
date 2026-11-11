@@ -1454,7 +1454,10 @@ function viewSuggestions() {
     : '';
   const KIND = { upgrade: (i) => i.old ? t('升级') : t('新系列'), retire: () => t('疑似退役') };
   const cards = items.map((i) => {
-    const pms = (PROV[i.providerId]?.models ?? []).filter((m) => !m.monitor).map((m) => (typeof m === 'string' ? m : m?.id));
+    // 监控位渠道（claude 展示位）不过滤 monitor 模型：对本渠道的建议而言它们就是可编辑清单；
+    // 其余渠道沿 f603154 口径：优先 item.ref（guard 附带，与对比表 refinfo 同源）
+    const pm = PROV[i.providerId];
+    const pms = (pm?.models ?? []).filter((m) => !m.monitor || pm?.monitor).map((m) => (typeof m === 'string' ? m : m?.id));
     const ref = i.old ?? (pms.includes(i.ref) ? i.ref : pms[0]) ?? null;
     const acts = i.kind === 'retire' ? [['remove', t('确认移除'), 'danger'], ['dismiss', t('放弃'), '']] : i.old ? [['add', t('添加并保留旧版'), 'primary'], ['replace', t('替换旧版'), ''], ['dismiss', t('放弃'), '']] : [['add', t('添加'), 'primary'], ['replace', t('替换 {v1}', { v1: ref ? modelLabel(ref) : t('现有') }), ''], ['dismiss', t('放弃'), '']];
     return `<article class="card sugg"><div class="sugg-h">${provLogo(PROV[i.providerId] ?? { id: i.providerId, name: provName(i.providerId) }, true)}<b>${esc(provName(i.providerId))}</b><span class="chip info">${KIND[i.kind](i)}</span><span class="when">${t('{v1}确认', { v1: relTime(i.lastSeen) })}</span></div>
@@ -1468,7 +1471,7 @@ function viewSuggestions() {
 }
 function openConfirm(id, act) {
   const i = S.inbox.find((x) => x.id === id); if (!i) return;
-  const p = PROV[i.providerId]; const before = (p?.models ?? []).filter((m) => !m.monitor).map((m) => m.id);
+  const p = PROV[i.providerId]; const before = (p?.models ?? []).filter((m) => !m.monitor || p?.monitor).map((m) => m.id);
   const ref = i.old ?? (before.includes(i.ref) ? i.ref : before[0]) ?? null;
   const after = act === 'add' ? [...before, i.model] : act === 'replace' ? before.map((m) => m === ref ? i.model : m) : act === 'remove' ? before.filter((m) => m !== i.old) : before;
   const TITLE = { add: t('添加模型'), replace: t('替换模型'), remove: t('确认移除'), dismiss: t('放弃此建议') };
