@@ -1440,9 +1440,10 @@ function infoRows(cand, cur) {
   const mods = (i) => (i?.modalities?.input ?? []).map((x) => MOD[x] ?? x).join(MGI18n.lang === 'en' ? ', ' : '、') || '—';
   const price = (i, k) => i?.cost?.[k] != null ? '$' + i.cost[k] : '—';
   const delta = (k) => { const a = cur?.cost?.[k], b = cand?.cost?.[k]; if (a == null || b == null || !a) return ''; const d = (b - a) / a; if (!d) return `<span class="muted">${t('持平')}</span>`; return `<span class="${d > 0 ? 'delta-up' : 'delta-down'}">${d > 0 ? '↑' : '↓'}${Math.abs(d * 100).toFixed(0)}%</span>`; };
-  const dep = (i) => i?.status === 'deprecated' ? `<span class="chip warn">${t('已弃用')}</span>` : '';
   return [[t('输入能力'), mods(cur), mods(cand), ''], [t('发布时间'), cur?.released ?? '—', cand?.released ?? '—', ''], [t('输入价格（每百万）'), price(cur, 'input'), price(cand, 'input'), delta('input')], [t('输出价格（每百万）'), price(cur, 'output'), price(cand, 'output'), delta('output')], [t('上下文'), cur?.ctx ? fmtInt(cur.ctx) : '—', cand?.ctx ? fmtInt(cand.ctx) : '—', ''], [t('最大输出'), cur?.maxout ? fmtInt(cur.maxout) : '—', cand?.maxout ? fmtInt(cand.maxout) : '—', '']];
 }
+// 对比卡表头的弃用标记：模块级 —— viewSuggestions（表头）与 infoRows（表体）共用
+const dep = (i) => i?.status === 'deprecated' ? `<span class="chip warn">${t('已弃用')}</span>` : '';
 const sameAs = (i) => i.refinfo && JSON.stringify([i.info?.cost?.input, i.info?.cost?.output, i.info?.ctx, i.info?.maxout]) === JSON.stringify([i.refinfo.cost.input, i.refinfo.cost.output, i.refinfo.ctx, i.refinfo.maxout]);
 function viewSuggestions() {
   if (!S) return subTabs('gateway-suggestions') + `<div class="view">${skCard(t('模型建议'), skRows(4))}</div>`;

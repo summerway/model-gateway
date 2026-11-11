@@ -667,7 +667,7 @@ test('inbox confirm button form: data-apply must not coexist with data-close (cl
 // ── 日志 › 请求（近 24h 混排明细）── v0.5 console 重做时列被砍成 6 列且写死 kind=served，
 // Claude Code 等订阅直连记录（observed，采集器导入）被整体过滤。2026-11-05 恢复：
 // 10 列（含输入/输出/缓存创建/缓存命中/成本）、served 与 observed 混排、渠道筛选按需拉取。
-function loadConsoleView(extraLocation = {}, extraSandbox = {}) {
+function loadConsoleView(extraLocation = {}, extraSandbox = {}, extraSetup = '') {
   const html = readFileSync(new URL('../src/dashboard/console.html', import.meta.url), 'utf8');
   const block = html.split('<script>').slice(1).map((s) => s.split('</script>')[0]).find((s) => s.includes('viewRequests'));
   assert.ok(block, 'console main script block not found');
@@ -680,8 +680,23 @@ function loadConsoleView(extraLocation = {}, extraSandbox = {}) {
     fetchJson: () => new Promise(() => {}), // 真实声明在切片截断点之后，这里给悬挂实现
     ...extraSandbox,
   };
-  return runInNewContext(defs + '\nS = { providers: [], logs: [] };\n({ viewRequests, viewChannels, loadLG, lgRow, uFiltersHtml, LG, U, state, MODEL_TYPES })', sandbox);
+  return runInNewContext(defs + '\nS = { providers: [], logs: [] };\n' + extraSetup + '\n({ viewRequests, viewChannels, viewSuggestions, loadLG, lgRow, uFiltersHtml, LG, U, state, MODEL_TYPES })', sandbox);
 }
+
+test('suggestions view: pending item renders without helper scope errors (dep must be module-level)', () => {
+  // 线上回归（2026-11-11）：f603154 把弃用标记 dep 声明在 infoRows 内部，
+  // viewSuggestions 表头却引用它 —— 首条 pending 建议（claude-fable-5-2）落地时才触发
+  // ReferenceError。钉住：带 pending 条目渲染建议页必须完整产出卡片。
+  const { viewSuggestions } = loadConsoleView('#gateway-suggestions', {}, [
+    "INBOX = { csrf: '', providers: {}, rollback: null };",
+    "PROV = { claude: { id: 'claude', name: 'Claude', monitor: true, models: [{ id: 'claude-opus-5-5', monitor: true }] } };",
+    "S.inbox = [{ id: 'x1', status: 'pending', kind: 'upgrade', providerId: 'claude', old: null, model: 'claude-fable-5-2', ref: 'claude-opus-5-5', info: { cost: { input: 8, output: 40 }, ctx: 200000, maxout: 64000, released: '2026-11-09', status: null }, refinfo: { cost: { input: 4, output: 20 }, ctx: 200000, maxout: 64000 } }];",
+  ].join('\n'));
+  const html = viewSuggestions();
+  assert.match(html, /claude-fable-5\.2/);
+  assert.match(html, /claude-opus-5\.5/);
+  assert.match(html, /2026-11-09/, '发布时间行渲染');
+});
 
 test('logs view: 10 列表头 + observed 混排（用量导入/耗时—/成本4位）+ 上游模型改写 A → B + 未回报 usage 行', () => {
   const { viewRequests, LG, state } = loadConsoleView();
