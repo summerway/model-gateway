@@ -108,7 +108,7 @@ test('GET / serves the console page (v0.5 起默认页)；/console 与 /dashboar
     assert.ok(resp.headers.get('content-type').startsWith('text/html'));
     const html = await resp.text();
     // 新版控制台标记：布局骨架 + 数据源 + 自动刷新 + 拓扑卡 + 密钥视图（旧 /keys 页并入）
-    for (const needle of ['id="auto-btn"', 'id="live-tag"', '/internal/dashboard', '/internal/usage', '链路拓扑', 'topologyHtml', 'gateway-keys']) {
+    for (const needle of ['id="auto-btn"', 'id="bell"', '/internal/dashboard', '/internal/usage', '链路拓扑', 'topologyHtml', 'gateway-keys']) {
       assert.ok(html.includes(needle), `page must reference ${needle}`);
     }
     // 旧路径永久重定向（书签/外链平滑过渡）

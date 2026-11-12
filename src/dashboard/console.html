@@ -73,7 +73,6 @@ body::before { content:""; position:fixed; inset:0 0 auto; height:env(safe-area-
 .icon-btn { width:32px; height:32px; display:grid; place-items:center; padding:0; border-radius:8px; border:1px solid var(--hair); background:var(--surface); cursor:pointer; }
 .icon-btn:hover { background:var(--accent-wash); }
 .icon-btn svg { width:16px; height:16px; }
-.proto-tag { font-size:11px; color:var(--muted); border:1px dashed var(--base); border-radius:6px; padding:2px 6px; white-space:nowrap; }
 .mark { position:relative; display:inline-flex; align-items:center; border:0; background:none; padding:0 1px; cursor:help; color:var(--muted); }
 .mark svg { width:13px; height:13px; display:block; }
 .mark .pop { display:none; position:absolute; top:calc(100% + 7px); left:0; z-index:60; width:236px; max-width:calc(100vw - 24px); padding:10px 12px; border-radius:8px; background:var(--surface); border:1px solid var(--hair); box-shadow:0 10px 28px rgba(0,0,0,.16); font-size:12px; line-height:1.65; color:var(--ink-2); text-align:left; font-weight:400; white-space:normal; pointer-events:none; }
@@ -90,6 +89,43 @@ body::before { content:""; position:fixed; inset:0 0 auto; height:env(safe-area-
 .icon-btn.is-success .fb-check { stroke-dasharray:1; stroke-dashoffset:0; animation:c-check .3s cubic-bezier(.16,1,.3,1); }
 .icon-btn.is-error { border-color:var(--crit-tx); color:var(--crit-tx); }
 .icon-btn:disabled { opacity:.7; cursor:default; }
+/* ── 消息提醒（顶栏铃铛）── */
+.bell-wrap { position:relative; flex:none; }
+.bell-btn { display:flex; align-items:center; gap:7px; height:32px; padding:0 9px 0 7px; border-radius:8px; border:1px solid var(--hair); background:var(--surface); cursor:pointer; }
+.bell-btn:hover { background:var(--accent-wash); }
+.bell-ico { position:relative; display:inline-flex; color:var(--ink-2); }
+.bell-ico svg { width:16px; height:16px; display:block; }
+.bell-dot { position:absolute; top:-2px; right:-3px; width:7px; height:7px; border-radius:50%; background:var(--warn); box-shadow:0 0 0 1.5px var(--surface); }
+.bell-count { font-size:12px; font-weight:600; color:var(--ink-2); white-space:nowrap; }
+.bell-btn.is-zero .bell-count, .bell-btn.is-zero .bell-dot { display:none; }
+.tools-sep { width:1px; height:18px; background:var(--hair); flex:none; }
+.notif-pop { position:absolute; top:calc(100% + 8px); right:0; z-index:40; width:min(400px, calc(100vw - 24px)); background:var(--surface); border:1px solid var(--hair); border-radius:12px; box-shadow:0 16px 40px rgba(0,0,0,.18); overflow:hidden; }
+.notif-tabs { display:flex; gap:2px; border-bottom:1px solid var(--hair); padding:0 10px; position:relative; }
+.notif-tabs button { border:0; background:none; padding:10px; margin-bottom:-1px; font:inherit; font-size:13px; color:var(--ink-2); cursor:pointer; white-space:nowrap; display:flex; align-items:center; gap:6px; position:relative; z-index:1; }
+.notif-tabs button:hover { color:var(--ink); }
+.notif-tabs button[aria-current="page"] { color:var(--ink); font-weight:600; }
+.notif-tabs > .sl-pill { position:absolute; left:0; bottom:0; height:2px; border-radius:2px; background:var(--accent); }
+.notif-body { max-height:min(60vh, 480px); overflow-y:auto; }
+.notif-pane { animation:n-slide .24s cubic-bezier(.3,.7,.3,1); }
+@keyframes n-slide { from { opacity:0; transform:translateX(12px); } }
+.notif-row { display:flex; gap:10px; align-items:flex-start; padding:11px 14px; text-decoration:none; color:inherit; }
+.notif-row + .notif-row, .notif-row + .notif-more { border-top:1px solid var(--hair); }
+.notif-row:hover { background:var(--accent-wash); }
+.notif-row .n-ico { flex:none; margin-top:2px; }
+.notif-row .n-ico svg, .notif-row .n-arr svg { width:14px; height:14px; display:block; }
+.notif-row.crit .n-ico { color:var(--crit); }
+.notif-row.warn .n-ico { color:var(--warn-tx); }
+.notif-row.info .n-ico { color:var(--accent); }
+.notif-main { flex:1; min-width:0; font-size:13px; line-height:1.5; }
+.notif-main .n-sub { display:block; font-size:12px; color:var(--muted); margin-top:1px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.notif-main .n-mono { font-family:var(--mono); font-size:12.5px; }
+.notif-row .chip { flex:none; margin-top:1px; }
+.notif-row .n-arr { flex:none; color:var(--muted); margin-top:4px; }
+.notif-empty { padding:28px 16px; text-align:center; color:var(--muted); font-size:12.5px; }
+.notif-more { display:block; padding:10px 12px; text-align:center; font-size:12.5px; border-top:1px solid var(--hair); text-decoration:none; }
+.notif-more:hover { background:var(--accent-wash); }
+.card.quota { transition:border-color .25s, box-shadow .25s; }
+.card.quota.hl { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-wash); }
 @keyframes c-spin { to { transform:rotate(360deg); } }
 @keyframes c-check { from { stroke-dashoffset:1; } to { stroke-dashoffset:0; } }
 .auto-btn { font-size:12px; border:1px solid var(--hair); border-radius:999px; padding:4px 10px; background:var(--surface); color:var(--ink-2); cursor:pointer; white-space:nowrap; }
@@ -306,7 +342,7 @@ tr.open .caret { transform:rotate(90deg); }
 .ax { fill:var(--muted); font-size:11px; font-family:var(--font); }
 .gl { stroke:var(--grid); stroke-width:1; }
 .bl { stroke:var(--base); stroke-width:1; }
-.tip { position:absolute; pointer-events:none; background:var(--tip-bg); color:var(--tip-fg); border-radius:8px; padding:8px 10px; font-size:12px; line-height:1.55; min-width:150px; max-width:280px; box-shadow:0 6px 18px rgba(0,0,0,.22); z-index:3; opacity:0; transition:opacity .12s; }
+.tip { position:absolute; pointer-events:none; background:var(--tip-bg); color:var(--tip-fg); border-radius:8px; padding:8px 10px; font-size:12px; line-height:1.55; min-width:150px; max-width:280px; box-shadow:0 6px 18px rgba(0,0,0,.22); z-index:50; opacity:0; transition:opacity .12s; }
 .tip.on { opacity:1; }
 .tip .tr { display:flex; justify-content:space-between; gap:14px; }
 .tip .tt { font-weight:600; margin-bottom:2px; }
@@ -377,7 +413,7 @@ tr.row.hl td { background:var(--accent-wash); }
 .empty { color:var(--muted); padding:24px 0; text-align:center; }
 
 @media (max-width:640px) {
-  .topbar-in { gap:12px; } .proto-tag { display:none; }
+  .topbar-in { gap:12px; } .bell-count { display:none; }
   .page-title { font-size:19px; }
   .tile .v { font-size:19px; }
   .tile:last-child:nth-child(odd) { grid-column:1/-1; }
@@ -385,7 +421,7 @@ tr.row.hl td { background:var(--accent-wash); }
   .card { padding:14px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .meter-fill, .share-fill, .mix span, .skel, .heat .cell, .caret { transition:none !important; animation:none !important; }
+  .meter-fill, .share-fill, .mix span, .skel, .heat .cell, .caret, .notif-pane { transition:none !important; animation:none !important; }
 }
 </style>
 
@@ -395,9 +431,10 @@ tr.row.hl td { background:var(--accent-wash); }
     <nav class="nav1" id="nav1" aria-label=""></nav>
     <div class="tools">
       <button class="auto-btn on" id="auto-btn" type="button" aria-pressed="true" title=""></button>
-      <span class="proto-tag" id="live-tag" title=""></span>
       <button class="auto-btn" id="language" type="button"></button>
       <button class="icon-btn" id="theme" type="button" aria-label=""><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg></button>
+      <span class="tools-sep" aria-hidden="true"></span>
+      <span class="bell-wrap"><button class="bell-btn is-zero" id="bell" type="button" aria-haspopup="true" aria-expanded="false" aria-label=""><span class="bell-ico"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M8 2a3.7 3.7 0 0 0-3.7 3.7c0 3-1.3 4.3-1.3 4.3h10s-1.3-1.3-1.3-4.3A3.7 3.7 0 0 0 8 2Z"/><path d="M6.5 12.7a1.6 1.6 0 0 0 3 0"/></svg><span class="bell-dot" aria-hidden="true"></span></span><span class="bell-count" id="bell-count"></span></button></span>
     </div>
   </div>
 </header>
@@ -651,7 +688,7 @@ function quotaCard(p) {
   const snapAt = p.probe?.fetchedAt ?? q.fetchedAt;
   const probeState = p.probe?.lastError ? `<span style="color:var(--crit)" title="${esc(p.probe.lastError)}">${t('探测失败')}</span> · ` : (p.probe?.stale ? `<span class="muted">${t('历史快照')}</span> · ` : '');
   const probeBtn = p.probe?.supported ? `<button class="icon-btn" type="button" data-probe="${esc(p.id)}" title="${t('查询本渠道最新额度')}" aria-label="${t('查询 {v1} 最新额度', { v1: esc(p.name) })}">${SVG_RF}</button>` : '';
-  return `<article class="card quota" aria-label="${esc(p.name)}">
+  return `<article class="card quota" data-prov="${esc(p.id)}" aria-label="${esc(p.name)}">
     <div class="q-head">${provLogo(p)}<div><div class="q-name">${esc(p.name)}<span style="margin-left:4px;vertical-align:-3px">${markersHtml(p)}</span></div><div class="q-plan">${esc(plan || '')}</div></div>${chip}</div>
     <div class="q-body">${body}</div>
     <div class="q-foot"><span style="display:inline-flex;align-items:center;gap:6px;min-width:0">${probeBtn}${snapAt ? probeState + t('{v1}更新', { v1: MGI18n.lang === 'en' ? relTime(snapAt).replace(/^Just/, 'just') : relTime(snapAt) }) : (probeBtn ? '' : '—')}</span><a class="alink" href="#usage-channels/${encodeURIComponent(p.id)}">${t('查看用量')}</a></div></article>`;
@@ -694,10 +731,7 @@ function viewOverview() {
     ${skCard(t('今日网关'), `<div style="display:grid;grid-template-columns:repeat(5,1fr);gap:14px">${skBar('76%', 18)}${skBar('76%', 18)}${skBar('76%', 18)}${skBar('76%', 18)}${skBar('76%', 18)}</div>`, 14)}</div>`;
   const totals = S.today.totals;
   const rate = totals.requests ? totals.ok / totals.requests : 1;
-  const alerts = [];
-  for (const p of S.providers) if (p.quota?.balance && Number(p.quota.balance.total) < 0) alerts.push(['crit', `<b>${t('{v1} 余额为负（¥{v2}）', { v1: esc(p.name), v2: p.quota.balance.total })}</b>${t('，经它的请求会失败，备用渠道会接力。')}`, `<a class="alink" href="#gateway-catalog">${t('查看调用链')}</a>`]);
-  if (rate < 0.95) alerts.push(['warn', `<b>${t('今日成功率 {v1}', { v1: fmtPct(rate) })}</b>${t('：{v1} 次请求失败。', { v1: fmtInt(totals.failed) })}`, `<a class="alink" href="#logs-requests">${t('查看失败请求')}</a>`]);
-  if (pending) alerts.push(['info', `<b>${t('{v1} 条模型建议', { v1: pending })}</b>${t('待处理。')}`, `<a class="alink" href="#gateway-suggestions">${t('去处理')}</a>`]);
+  // 欠费/成功率/模型建议告警已移入顶栏铃铛（notifAlerts），概览不再重复提示
   // 探测失败且无快照（如 Claude 凭据失效）：按额度形态保留卡片并显示原因，渠道不从概览消失
   const failed = (p) => !p.quota && p.probe?.supported && p.probe?.lastError;
   const subs = S.providers.filter((p) => (p.quota && (p.quota.fiveHour || p.quota.weekly)) || (failed(p) && p.quotaKind === 'tiers'));
@@ -705,7 +739,6 @@ function viewOverview() {
   const fallbacks = S.fallbacksToday ?? S.events.filter((e) => /fallback|demoted/.test(e.type)).length;
   const served = S.dayClient.filter((r) => r.day === TODAY && r.kind === 'served').reduce((a, r) => a + r.tokens, 0);
   return head(t('概览'), t('现在是否正常、额度还剩多少')) + `<div class="view">
-    ${alerts.length ? `<div class="alerts">${alerts.map(([lv, msg, act]) => `<div class="alert ${lv}">${I[lv]}<div>${msg}</div><span class="act">${act}</span></div>`).join('')}</div>` : ''}
     <section aria-label="${t('订阅额度')}"><div class="card-h" style="margin:4px 0 10px"><h2>${t('订阅额度')}</h2></div>
       <div class="grid-4">${subs.map(quotaCard).join('')}</div></section>
     <section class="grid-2" aria-label="${t('余额与网关')}">
@@ -744,7 +777,6 @@ async function simulateRefresh(silent = false, force = null) {
     if (currentView() === 'usage-channels' && !U.loading) await loadU();
     else if (currentView() === 'logs-requests' && !LG.loading) await loadLG(); // 保留渠道/口径筛选重拉（60s 自动刷新覆盖）
     else render();
-    markLive();
   }
   catch (e) { console.error(e); return; }
 }
@@ -757,12 +789,6 @@ function probeClick(btn) {
     const failed = S.providers.find((x) => x.id === id)?.probe?.lastError;
     setTimeout(() => { paint(failed ? 'error' : 'success'); setTimeout(() => paint('idle'), 1400); }, Math.max(0, 350 - (Date.now() - start)));
   });
-}
-function markLive() {
-  const tag = document.querySelector('#live-tag');
-  if (!tag) return;
-  const d = new Date(S.generatedAt);
-  tag.textContent = t('实时 · {v1}:{v2}', { v1: pad(d.getHours()), v2: pad(d.getMinutes()) });
 }
 /* 自动刷新：与老页同口径 —— 概览 60s / 用量 30s，按当前视图动态切换；可暂停；切走暂停，回来立即补拉 */
 let autoTimer = null, autoEnabled = true;
@@ -1671,11 +1697,87 @@ function viewEvents() {
     </div>`;
 }
 
+/* ── 消息提醒（顶栏铃铛）：Tab1 告警与发现 / Tab2 错误事件；数据与概览同源，无已读态（角标=当前活跃数）── */
+let NOTIF_TAB = 'alerts';
+let SUGG_KIND;
+labelUpdates.push(() => { SUGG_KIND = { upgrade: (i) => i.old ? t('升级') : t('新系列'), retire: () => t('疑似退役') }; });
+labelUpdates.at(-1)();
+function notifAlerts() {
+  // 口径沿旧概览 alert 条：欠费（每渠道一行）→ 成功率 <95% → 待处理模型建议（逐条）
+  if (!S) return [];
+  const rows = [];
+  for (const p of S.providers) if (p.quota?.balance && Number(p.quota.balance.total) < 0)
+    rows.push({ lv: 'crit', title: t('{v1} 余额为负（¥{v2}）', { v1: `<b>${esc(p.name)}</b>`, v2: p.quota.balance.total }) + t('，经它的请求会失败，备用渠道会接力。'), href: `#overview/${encodeURIComponent(p.id)}` });
+  const totals = S.today?.totals;
+  const rate = totals?.requests ? totals.ok / totals.requests : 1;
+  if (rate < 0.95) rows.push({ lv: 'warn', title: t('今日成功率 {v1}', { v1: `<b>${fmtPct(rate)}</b>` }) + t('：{v1} 次请求失败。', { v1: fmtInt(totals.failed) }), href: '#logs-requests' });
+  for (const i of S.inbox ?? []) if (i.status === 'pending' || i.status === 'failed')
+    rows.push({ lv: 'info', title: `<b>${esc(provName(i.providerId))}</b> · <span class="n-mono">${esc(modelLabel(i.model))}</span>`, sub: `${SUGG_KIND[i.kind]?.(i) ?? ''} · ${t('{v1}确认', { v1: relTime(i.lastSeen) })}`, href: '#gateway-suggestions' });
+  return rows;
+}
+function notifErrors() {
+  // 与事件页「只看问题」同口径（crit+warn），连续同类聚合 ×n，近 20 条
+  if (!S) return [];
+  const groups = [];
+  for (const e of S.events) {
+    if (!['crit', 'warn'].includes((EV[e.type] ?? ['', ''])[0])) continue;
+    const last = groups.at(-1);
+    if (last && last.type === e.type && last.model === e.model && last.providerId === e.providerId && last.client === e.client) last.n++;
+    else groups.push({ ...e, n: 1 });
+  }
+  return groups.slice(0, 20);
+}
+function renderNotif() {
+  const pop = $('#notif-pop');
+  if (!pop) return;
+  const rows = notifAlerts(), errs = notifErrors();
+  pop.innerHTML = `<nav class="notif-tabs" id="notifTabs" aria-label="${t('消息提醒')}"><button type="button" data-nt="alerts" ${NOTIF_TAB === 'alerts' ? 'aria-current="page"' : ''}>${t('告警与发现')}${rows.length ? `<span class="count">${rows.length}</span>` : ''}</button><button type="button" data-nt="errors" ${NOTIF_TAB === 'errors' ? 'aria-current="page"' : ''}>${t('错误事件')}${errs.length ? `<span class="count">${errs.length}</span>` : ''}</button></nav><div class="notif-body"><div class="notif-pane">${NOTIF_TAB === 'alerts'
+    ? (rows.length ? rows.map((r) => `<a class="notif-row ${r.lv}" href="${r.href}"><span class="n-ico">${I[r.lv]}</span><span class="notif-main">${r.title}${r.sub ? `<span class="n-sub">${r.sub}</span>` : ''}</span><span class="n-arr">${I.caret}</span></a>`).join('') : `<div class="notif-empty">${t('暂无告警与发现，一切正常')}</div>`)
+    : (errs.length ? errs.map((g) => { const [lv, l] = EV[g.type] ?? ['', g.type]; const pn = g.providerId != null ? provName(g.providerId) : ''; const main = (pn ? esc(pn) : '') + (g.model ? `${pn ? ' · ' : ''}<span class="n-mono">${esc(modelLabel(g.model))}</span>` : ''); const d = evDetail(g); return `<a class="notif-row ${lv}" href="#logs-events"><span class="chip ${lv}">${l}</span><span class="notif-main">${main || esc(l)}${g.n > 1 ? ` <span class="muted">× ${g.n}</span>` : ''}${d ? `<span class="n-sub">${clock(g.ts)} · ${esc(d)}</span>` : ''}</span></a>`; }).join('') + `<a class="notif-more" href="#logs-events">${t('查看全部')} ›</a>` : `<div class="notif-empty">${t('暂无错误事件')}</div>`)}</div></div>`;
+  mountPills();
+}
+function closeNotif() { $('#notif-pop')?.remove(); $('#bell')?.setAttribute('aria-expanded', 'false'); }
+function toggleNotif() {
+  const open = $('#notif-pop');
+  closeNotif();
+  if (open || !S) return;
+  const pop = document.createElement('div');
+  pop.id = 'notif-pop'; pop.className = 'notif-pop'; pop.setAttribute('role', 'dialog'); pop.setAttribute('aria-label', t('消息提醒'));
+  $('.bell-wrap').append(pop);
+  $('#bell').setAttribute('aria-expanded', 'true');
+  renderNotif();
+  const left = pop.getBoundingClientRect().left; // 窄屏右锚会溢出视口左侧：换算到包含块坐标系钳到 12px
+  if (left < 12) { const bl = $('.bell-wrap').getBoundingClientRect().left; pop.style.right = 'auto'; pop.style.left = `${12 - bl}px`; }
+}
+function updateBell() {
+  const btn = $('#bell');
+  if (!btn) return;
+  const n = notifAlerts().length;
+  btn.classList.toggle('is-zero', !n);
+  $('#bell-count').textContent = t('{v1} 条提醒', { v1: n });
+  // 不设 title：计数已在按钮文本里，悬停 tooltip 信息重复（2026-11 移除）
+  btn.setAttribute('aria-label', t('消息提醒'));
+  if ($('#notif-pop')) renderNotif(); // 面板开着时随自动刷新同步内容
+}
+/* 概览额度卡定位：#overview/<providerId> 锚点仅在真实导航时采纳一次（自动刷新重渲染不重放） */
+const OV = { lastFocus: null };
+function overviewFocus(param, force = false) {
+  if (!S || !param || (!force && OV.lastFocus === param)) return;
+  requestAnimationFrame(() => {
+    const el = document.querySelector(`.quota[data-prov="${CSS.escape(param)}"]`);
+    OV.lastFocus = param;
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: reduced ? 'auto' : 'smooth' });
+    el.classList.add('hl');
+    setTimeout(() => el.classList.remove('hl'), 2400);
+  });
+}
+
 /* ── 渲染 ── */
 let firstOverview = !store.get('seenOverview', false);
 const pillPos = new Map(); // key -> 上次选中项位置，跨重渲染做 FLIP 滑动
 function mountPills() {
-  for (const c of document.querySelectorAll('.tabs2, .seg')) {
+  for (const c of document.querySelectorAll('.tabs2, .seg, .notif-tabs')) {
     const key = c.id || (c.dataset.seg ? 'seg:' + c.dataset.seg : 'tabs2:' + (c.getAttribute('aria-label') || ''));
     const active = c.querySelector('[aria-current="page"], [aria-pressed="true"]');
     if (!active) continue;
@@ -1706,7 +1808,7 @@ function render() {
   if (view === 'overview' && S) MGTopology.mount(S, render);
   mountPills();
   animateRolls();
-  if (view === 'overview') { animateMeters(firstOverview || R_ENTERING); firstOverview = false; store.set('seenOverview', true); }
+  if (view === 'overview') { animateMeters(firstOverview || R_ENTERING); firstOverview = false; store.set('seenOverview', true); overviewFocus(hashParam()); }
   if (S && view === 'usage-summary') drawHeat();
   if (S && view === 'usage-trends') drawTrends();
   if (view === 'usage-channels') requestAnimationFrame(drawU);
@@ -1736,7 +1838,21 @@ document.addEventListener('click', (e) => {
   const probe = e.target.closest('[data-probe]'); if (probe) { probeClick(probe); return; }
   const rbBtn = e.target.closest('[data-rollback]'); if (rbBtn) { rbBtn.disabled = true; rbBtn.textContent = t('回滚中…'); fetch('/internal/inbox/rollback', { method: 'POST', headers: { 'content-type': 'application/json', 'x-inbox-csrf': INBOX.csrf }, body: '{}' }).then((r) => r.json()).then(async (d) => { if (d.error) { rbBtn.textContent = t('失败：') + d.error; return; } await simulateRefresh(false, 'all'); }).catch((err) => { rbBtn.textContent = t('失败：') + err.message; }); return; }
 });
-document.addEventListener('keydown', (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('tr.row')) { e.preventDefault(); e.target.click(); } if (e.key === 'Escape') document.querySelector('.modal-bg')?.remove(); });
+document.addEventListener('keydown', (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('tr.row')) { e.preventDefault(); e.target.click(); } if (e.key === 'Escape') { document.querySelector('.modal-bg')?.remove(); closeNotif(); } });
+$('#bell').addEventListener('click', toggleNotif);
+document.addEventListener('click', (e) => {
+  const nt = e.target.closest('[data-nt]');
+  if (nt) { if (NOTIF_TAB !== nt.dataset.nt) { NOTIF_TAB = nt.dataset.nt; renderNotif(); } return; }
+  const row = e.target.closest('#notif-pop a[href^="#"]');
+  if (row) {
+    const href = row.getAttribute('href');
+    closeNotif();
+    // 同锚点二次点击（hash 不变不触发 hashchange）：手动重放定位
+    if (href === location.hash && href.startsWith('#overview/')) { let p; try { p = decodeURIComponent(href.slice(10)); } catch { p = href.slice(10); } overviewFocus(p, true); }
+    return;
+  }
+  if ($('#notif-pop') && !e.target.closest('.bell-wrap')) closeNotif(); // 点面板外关闭
+});
 /* 主题三态：auto（跟随系统）→ light → dark；按钮 icon/提示随态更新，系统切换实时跟随（对齐老版 common.js applyTheme） */
 const THEME_SVG = {
   auto: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>',
@@ -1770,13 +1886,12 @@ function updateChrome() {
   $('.brand').setAttribute('aria-label', t('回到概览'));
   $('#nav1').setAttribute('aria-label', t('主导航'));
   $('#auto-btn').title = t('点击暂停 / 恢复自动刷新');
-  $('#live-tag').title = t('自动刷新于');
-  if (S) markLive(); else $('#live-tag').textContent = t('实时');
   const button = $('#language');
   button.textContent = t('中 / EN');
   button.title = t('切换语言');
   button.setAttribute('aria-label', t('切换语言'));
   updateAutoBtn();
+  updateBell();
   applyTheme();
 }
 $('#language').addEventListener('click', () => MGI18n.setLang(MGI18n.lang === 'zh' ? 'en' : 'zh'));
@@ -1860,6 +1975,7 @@ function applyData() {
   PROV_COLOR = rankColors(S.dayProvider, 'providerId');
   rebuildProvOfModel();
   pending = S.inbox.filter((i) => i.status === 'pending' || i.status === 'failed').length;
+  updateBell();
 }
 (async () => {
   // 数据未到 → 各视图按自身布局渲染骨架（render 内部各 view 的 !S 分支）
@@ -1869,7 +1985,7 @@ function applyData() {
     document.querySelector('#auto-btn')?.addEventListener('click', () => { autoEnabled = !autoEnabled; updateAutoBtn(); });
   };
   try {
-    await loadConsoleData(); applyData(); markLive(); startAutoRefresh(); wireAuto();
+    await loadConsoleData(); applyData(); startAutoRefresh(); wireAuto();
   } catch (e) {
     BOOT_ERR = e.message; console.error(e); render();
     // 骨架保留、顶部报错，稍后自动重试

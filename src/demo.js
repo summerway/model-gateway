@@ -130,8 +130,13 @@ export function seedDemo({ usageLog, events, quotaProbe, activator, inbox, prici
     st.fetchedAt = now;
     st.expiresAt = now + 24 * 3600000;
     st.snapshot = { ok: true, stale: false, fetchedAt: stamp(now),
+      // 欠费演示（codex：demo 的 GPT 订阅渠道）——负余额复刻 2026-11 deepseek 事故形态，
+      // 供消息提醒铃铛 → 概览卡片高亮链路演示；deepseek 保持正余额对照。代价：codex
+      // 不再种 5h 窗口 tiers/激活锚点（glm-coding 与 claude 仍保留该演示）
       ...(id === 'deepseek'
         ? { balance: { total: '268.50', granted: '18.50', toppedUp: '250.00', currency: 'CNY' }, isAvailable: true }
+        : id === 'codex'
+        ? { balance: { total: '-3.20', granted: '0', toppedUp: '0', currency: 'CNY' }, isAvailable: false }
         : { level: id === 'claude' ? 'max' : 'pro', tiers: {
             fiveHour: tier(id === 'glm-coding' ? 93 : id === 'claude' ? 38 : 62, 3.5),
             weekly: tier(id === 'claude' ? 46 : 27, 92),
