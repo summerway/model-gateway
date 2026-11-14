@@ -413,7 +413,11 @@ tr.row.hl td { background:var(--accent-wash); }
 .empty { color:var(--muted); padding:24px 0; text-align:center; }
 
 @media (max-width:640px) {
-  .topbar-in { gap:12px; } .bell-count { display:none; }
+  /* 顶栏两行：品牌+工具一行，主导航独占第二行横滑 —— 一级页签不再被主题/语言/实时刷新/铃铛挤压截断 */
+  .topbar-in { flex-wrap:wrap; gap:4px 12px; }
+  .tools { order:2; margin-left:auto; }
+  .nav1 { order:3; flex:1 1 100%; padding:2px 0 6px; }
+  .bell-count { display:none; }
   .page-title { font-size:19px; }
   .tile .v { font-size:19px; }
   .tile:last-child:nth-child(odd) { grid-column:1/-1; }
@@ -520,11 +524,12 @@ const FB_ICON = {
   success: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="fb-check" pathLength="1" d="m3 8 3.2 3.2L13 4.5"/></svg>',
   error: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg>',
 };
+/* 状态图标：实底徽章 + evenodd 镂空字形 —— 12-16px 小尺寸下描边圆的「!/i」几乎不可见（2026-11-22 实测），实底在任何尺寸都清晰 */
 const I = {
-  warn: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 2 1.5 13.5h13Z" stroke-linejoin="round"/><path d="M8 6.5v3.2M8 11.6v.1"/></svg>',
-  crit: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="6.2"/><path d="M8 4.8v3.8M8 10.9v.1"/></svg>',
+  warn: '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M9.41 2.75a1.63 1.63 0 0 0-2.82 0L1.35 12.16a1.63 1.63 0 0 0 1.41 2.44h10.48a1.63 1.63 0 0 0 1.41-2.44L9.41 2.75ZM8 5.6a1 1 0 0 1 1 1v2.5a1 1 0 1 1-2 0V6.6a1 1 0 0 1 1-1Zm0 6.6a1.1 1.1 0 1 1 0-2.2 1.1 1.1 0 0 1 0 2.2Z"/></svg>',
+  crit: '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm0 2.7a1 1 0 0 1 1 1v3.4a1 1 0 1 1-2 0V5.2a1 1 0 0 1 1-1Zm0 8a1.1 1.1 0 1 1 0-2.2 1.1 1.1 0 0 1 0 2.2Z"/></svg>',
   ok: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m3.5 8.3 2.8 2.8 6-6.2"/></svg>',
-  info: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="6.2"/><path d="M8 7.2v4M8 4.9v.1"/></svg>',
+  info: '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm0 2.2a1.1 1.1 0 1 1 0 2.2 1.1 1.1 0 0 1 0-2.2Zm1 3.5a1 1 0 0 0-2 0v2.6a1 1 0 1 0 2 0V7.2Z"/></svg>',
   caret: '<svg class="caret" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg>',
 };
 
