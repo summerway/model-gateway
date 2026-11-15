@@ -1836,7 +1836,9 @@ document.addEventListener('click', (e) => {
   const ucl = e.target.closest('[data-ufclear]'); if (ucl) { U.prov = ''; U.client = ''; U.model = ''; U.data = null; loadU(); return; }
   const uk = e.target.closest('[data-uk]'); if (uk) { const k = uk.dataset.uk; U.hidden.has(k) ? U.hidden.delete(k) : U.hidden.add(k); const lg = document.querySelector('#main .u-legend'); if (lg) lg.innerHTML = uLegendHtml(); drawUTrend(); return; }
   const us = e.target.closest('[data-usrc]'); if (us) { const c = us.dataset.usrc; U.srcHidden.has(c) ? U.srcHidden.delete(c) : U.srcHidden.add(c); const lg = document.querySelector('#main .u-src-legend'); if (lg) lg.innerHTML = uSrcLegendHtml(uClassify()); drawUSource(); return; }
-  const pb = e.target.closest('[data-prov]'); if (pb) { state.catalogProv = pb.dataset.prov || null; save(); render(); return; }
+  // 额度卡 <article data-prov> 只是滚动定位锚点（overviewFocus 查询用），不是点击目标；
+  // 概览卡内按钮（如 data-probe 刷新）的点击必须穿透到各自分支，因此渠道筛选只认 button[data-prov]
+  const pb = e.target.closest('button[data-prov]'); if (pb) { state.catalogProv = pb.dataset.prov || null; save(); render(); return; }
   const h = e.target.closest('[data-hide]'); if (h) { const k = h.dataset.hide; hidden.has(k) ? hidden.delete(k) : hidden.add(k); store.set('hidden', [...hidden]); if (currentView() === 'usage-trends') { drawTrends(); h.setAttribute('aria-pressed', String(!hidden.has(k))); } else render(); return; }
   const row = e.target.closest('tr.row'); if (row) { toggleBreakdownRow(row); return; }
   const act = e.target.closest('[data-act]'); if (act) { openConfirm(act.dataset.id, act.dataset.act); return; }

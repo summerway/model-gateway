@@ -664,6 +664,20 @@ test('inbox confirm button form: data-apply must not coexist with data-close (cl
   assert.match(html, /closest\('\[data-apply\]'\)/, '确认分支按 closest 分派');
 });
 
+test('overview quota card clicks must not be swallowed by the data-prov catalog branch', () => {
+  // 线上回归（2026-11-12）：aac056e 给概览额度卡 <article class="card quota" data-prov> 加了
+  // data-prov 作滚动定位锚点，但点击委托里 [data-prov] 分支排在 [data-probe] 之前 ——
+  // 卡内刷新钮的点击被锚点属性截获，静默改 catalogProv 后 render 返回，探测分支永远
+  // 不触发，用户点刷新毫无反应。钉住：渠道筛选分支只认 button[data-prov]（prov-strip
+  // 与 ✕ 清除钮都是 button），锚点 article 上的属性不参与分派。
+  const html = readFileSync(new URL('../src/dashboard/console.html', import.meta.url), 'utf8');
+  assert.match(html, /closest\('button\[data-prov\]'\)/, '渠道筛选分支必须限定 button[data-prov]');
+  assert.doesNotMatch(html, /closest\('\[data-prov\]'\)/, '不得用裸 [data-prov] 选择器吞掉卡内点击');
+  // 额度卡锚点与刷新钮同时存在（回归的触发形态），且 [data-probe] 分派保留
+  assert.match(html, /card quota" data-prov=/, '额度卡保留 data-prov 滚动锚点');
+  assert.match(html, /closest\('\[data-probe\]'\)/, '探测刷新按 closest 分派');
+});
+
 // ── 日志 › 请求（近 24h 混排明细）── v0.5 console 重做时列被砍成 6 列且写死 kind=served，
 // Claude Code 等订阅直连记录（observed，采集器导入）被整体过滤。2026-11-05 恢复：
 // 10 列（含输入/输出/缓存创建/缓存命中/成本）、served 与 observed 混排、渠道筛选按需拉取。
