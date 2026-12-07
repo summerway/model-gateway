@@ -1,7 +1,7 @@
 // window-activator-claude.test.js — 5h window activation for type:claude
 // (Claude 消费级订阅监控伪 provider)。2026-10-19 重实现后的契约：
 // 网关进程绝不直发订阅 OAuth /v1/messages（客户端指纹门控 429，2026-10-14
-// 实测）——claude 激活经 claimClaudeActivation()/reportClaudeResult() 委托
+// 实测）——claude 激活经 claim()/report() 委托
 // 真 Claude Code CLI 执行器（compose sidecar）领取/回报；状态机（窗口观测/
 // 去重/退避/锚定/事件/告警）仍在 WindowActivator 内。测试覆盖：claim 到点
 // 开火与幂等、失败退避、claim 过期收扫、周额度满额抑制、claudeModel 未配置
@@ -82,14 +82,14 @@ test('claude claim/report: 到点领取一次、回报成功锚定下一窗口�
   const activator = makeActivator(clock, probe, events);
 
   await activator.tick(); // reset 未到 → 不可领取（响应带 dueAt = 窗口重置时刻）
-  const early = activator.claimClaudeActivation();
+  const early = await activator.claim('claude');
   assert.equal(early.due, false);
   assert.equal(early.reason, 'not yet reset');
   assert.equal(early.dueAt, new Date(resetMs).toISOString());
 
   clock.t = resetMs + 5_000;
   await activator.tick();
-  const claim = activator.claimClaudeActivation();
+  const claim = await activator.claim('claude');
   assert.equal(claim.due, true);
   assert.equal(claim.model, 'claude-haiku-5-5');
   assert.equal(claim.prompt, 'say ok');
@@ -99,7 +99,7 @@ test('claude claim/report: 到点领取一次、回报成功锚定下一窗口�
   assert.match(claim.claimId, /^cl-/);
 
   // 回合在途：不重复发放（单执行器语义）
-  const dup = activator.claimClaudeActivation();
+  const dup = await activator.claim('claude');
   assert.equal(dup.due, false);
   assert.equal(dup.reason, 'claim in flight');
   const snap = activator.snapshot();
@@ -107,8 +107,8 @@ test('claude claim/report: 到点领取一次、回报成功锚定下一窗口�
   assert.equal(snap.claude.claim.id, claim.claimId);
 
   // 回报成功 → 事件 + 本地锚定下一窗口（回报时刻 + 5h + pad）
-  const rep = activator.reportClaudeResult(claim.claimId, { ok: true, durationMs: 4200 });
-  assert.equal(rep.recorded, true);
+  const rep = await activator.report('claude', claim.claimId, { ok: true, durationMs: 4200 });
+  assert.equal(rep.accepted, true);
   const acts = events.list({ type: 'activation' });
   assert.equal(acts.length, 1);
   assert.equal(acts[0].ok, true);
@@ -121,7 +121,7 @@ test('claude claim/report: 到点领取一次、回报成功锚定下一窗口�
 
   // 同一 reset 时刻幂等：不再次发放（旧时刻已处理，新 pending 是锚定的下一窗口）
   await activator.tick();
-  const after = activator.claimClaudeActivation();
+  const after = await activator.claim('claude');
   assert.equal(after.due, false);
   assert.ok(['already handled', 'not yet reset'].includes(after.reason), `unexpected reason: ${after.reason}`);
   const pending = activator.snapshot().claude.pendingReset;
@@ -141,10 +141,10 @@ test('claude claim/report: 回报失败 → 退避期内不发放，退避期满
 
   clock.t = resetMs + 1_000;
   await activator.tick();
-  const c1 = activator.claimClaudeActivation();
+  const c1 = await activator.claim('claude');
   assert.equal(c1.due, true);
-  const rep = activator.reportClaudeResult(c1.claimId, { ok: false, status: 1, error: 'cli exited 1: boom' });
-  assert.equal(rep.recorded, true);
+  const rep = await activator.report('claude', c1.claimId, { ok: false, status: 1, error: 'cli exited 1: boom' });
+  assert.equal(rep.accepted, true);
   const acts = events.list({ type: 'activation' });
   assert.equal(acts[0].ok, false);
   assert.equal(acts[0].attempt, 1);
@@ -152,17 +152,17 @@ test('claude claim/report: 回报失败 → 退避期内不发放，退避期满
 
   clock.t = resetMs + 60_000; // 120s 退避未满 → 不发放
   await activator.tick();
-  const mid = activator.claimClaudeActivation();
+  const mid = await activator.claim('claude');
   assert.equal(mid.due, false);
   assert.equal(mid.reason, 'backoff');
   assert.equal(mid.dueAt, mid.nextAttemptAt); // dueAt = 退避期满时刻
 
   clock.t = resetMs + 125_000; // 退避期满、仍在重试窗口（failures>0 + giveUp 内）
   await activator.tick();
-  const c2 = activator.claimClaudeActivation();
+  const c2 = await activator.claim('claude');
   assert.equal(c2.due, true);
   assert.notEqual(c2.claimId, c1.claimId);
-  activator.reportClaudeResult(c2.claimId, { ok: true, durationMs: 800 });
+  await activator.report('claude', c2.claimId, { ok: true, durationMs: 800 });
   const acts2 = events.list({ type: 'activation' });
   assert.equal(acts2[0].ok, true); // newest-first
   assert.equal(acts2[0].attempt, 2);
@@ -178,7 +178,7 @@ test('claude claim 过期（执行器死亡/失联）→ tick 收扫：失败入
 
   clock.t = resetMs + 5_000;
   await activator.tick();
-  const claim = activator.claimClaudeActivation();
+  const claim = await activator.claim('claude');
   assert.equal(claim.due, true);
 
   // 不回报，越过 TTL（60+30s）→ tick 收扫：按失败处理并解锁
@@ -192,15 +192,15 @@ test('claude claim 过期（执行器死亡/失联）→ tick 收扫：失败入
   assert.equal(snap.claim, null);
 
   // 迟到的回报 → 忽略（unknown claim）
-  const late = activator.reportClaudeResult(claim.claimId, { ok: true });
-  assert.equal(late.recorded, false);
+  const late = await activator.report('claude', claim.claimId, { ok: true });
+  assert.equal(late.accepted, false);
   assert.equal(events.list({ type: 'activation' }).length, 1);
 
   // 退避中不重新发放；退避期满（仍在 giveUp 窗口）可再领取
-  assert.equal(activator.claimClaudeActivation().reason, 'backoff');
+  assert.equal((await activator.claim('claude')).reason, 'backoff');
   clock.t += 125_000;
   await activator.tick();
-  assert.equal(activator.claimClaudeActivation().due, true);
+  assert.equal((await activator.claim('claude')).due, true);
 });
 
 test('claude: 周（订阅级）额度满额 → 不发放；周重置后回归', async () => {
@@ -214,7 +214,7 @@ test('claude: 周（订阅级）额度满额 → 不发放；周重置后回归'
 
   clock.t = resetMs + 5_000;
   await activator.tick();
-  const claim = activator.claimClaudeActivation();
+  const claim = await activator.claim('claude');
   assert.equal(claim.due, false);
   assert.equal(claim.reason, 'quota_exhausted');
   assert.equal(claim.resumesAt, new Date(weeklyResetMs).toISOString());
@@ -234,9 +234,9 @@ test('claude: 周（订阅级）额度满额 → 不发放；周重置后回归'
   await probe.refresh('claude', { force: true });
   clock.t = nextReset + 5_000;
   await activator.tick();
-  const c = activator.claimClaudeActivation();
+  const c = await activator.claim('claude');
   assert.equal(c.due, true, '额度恢复后激活回归');
-  activator.reportClaudeResult(c.claimId, { ok: true, durationMs: 10 });
+  await activator.report('claude', c.claimId, { ok: true, durationMs: 10 });
   assert.equal(events.list({ type: 'activation' })[0].ok, true);
 });
 
@@ -257,7 +257,7 @@ test('claude 未配置 claudeModel → 整体跳过', async () => {
 
   clock.t = resetMs + 5_000;
   await activator.tick();
-  const claim = activator.claimClaudeActivation();
+  const claim = await activator.claim('claude');
   assert.equal(claim.due, false);
   assert.match(claim.reason, /not configured/);
   assert.equal(events.list({ type: 'activation' }).length, 0);
@@ -281,9 +281,9 @@ test('claude: five_hour 清掉 resets_at 后保留观测仍驱动领取；展示
   const events = new EventLog();
   const activator = makeActivator(clock, probe, events);
   await activator.tick();
-  const claim = activator.claimClaudeActivation();
+  const claim = await activator.claim('claude');
   assert.equal(claim.due, true, '保留的外部观测仍驱动激活');
-  activator.reportClaudeResult(claim.claimId, { ok: true, durationMs: 5 });
+  await activator.report('claude', claim.claimId, { ok: true, durationMs: 5 });
 
   const snap = probe.snapshot().claude;
   assert.equal(snap.tiers.fiveHour.estimatedReset, true);
@@ -301,7 +301,7 @@ test('claude: 自然窗口错过且零失败 → 不再发放（防陈旧 pendin
   // 执行器全程缺位：错过 delaySec 自然窗口，无失败记录
   clock.t = resetMs + 30 * 60_000;
   await activator.tick();
-  const claim = activator.claimClaudeActivation();
+  const claim = await activator.claim('claude');
   assert.equal(claim.due, false);
   assert.equal(claim.reason, 'window passed');
   assert.equal(events.list({ type: 'activation' }).length, 0);
@@ -318,9 +318,9 @@ test('claude: 重试到 give-up → 重排下一窗口续链（闲置时上游�
   // 窗口内激活失败一次（退避 120s）
   clock.t = resetMs + 1_000;
   await activator.tick();
-  const c1 = activator.claimClaudeActivation();
+  const c1 = await activator.claim('claude');
   assert.equal(c1.due, true);
-  activator.reportClaudeResult(c1.claimId, { ok: false, error: 'cli exited 1: boom' });
+  await activator.report('claude', c1.claimId, { ok: false, error: 'cli exited 1: boom' });
 
   // 越过 giveUpAfterSec（600s）→ 标记已处理 + claude 重排 reset+5h+pad，链不断
   clock.t = resetMs + 700_000;
@@ -334,7 +334,7 @@ test('claude: 重试到 give-up → 重排下一窗口续链（闲置时上游�
 
   // 下一 tick：pending 换入重排时刻（未到期 → 不发放，响应带 dueAt）
   await activator.tick();
-  const mid = activator.claimClaudeActivation();
+  const mid = await activator.claim('claude');
   assert.equal(mid.due, false);
   assert.equal(mid.reason, 'not yet reset');
   assert.equal(mid.dueAt, new Date(requeuedMs).toISOString());
@@ -342,10 +342,10 @@ test('claude: 重试到 give-up → 重排下一窗口续链（闲置时上游�
   // 到重排时刻 → 照常领取激活（链已续上）
   clock.t = requeuedMs + 5_000;
   await activator.tick();
-  const c2 = activator.claimClaudeActivation();
+  const c2 = await activator.claim('claude');
   assert.equal(c2.due, true);
   assert.equal(c2.task, 'activate');
-  activator.reportClaudeResult(c2.claimId, { ok: true, durationMs: 100 });
+  await activator.report('claude', c2.claimId, { ok: true, durationMs: 100 });
   assert.equal(events.list({ type: 'activation' })[0].ok, true);
 });
 
@@ -403,7 +403,7 @@ test('token 哨兵: margin 临近 → 发放 token-refresh 回合；轮换成功
   const snapBefore = activator.snapshot().claude.tokenRefresh;
   assert.equal(snapBefore.state, 'due');
 
-  const claim = activator.claimClaudeActivation();
+  const claim = await activator.claim('claude');
   assert.equal(claim.due, true);
   assert.equal(claim.task, 'token-refresh');
   assert.equal(claim.trigger, 'margin');
@@ -414,8 +414,8 @@ test('token 哨兵: margin 临近 → 发放 token-refresh 回合；轮换成功
   // CLI 轮换：expiresAt 前移 8h
   const rotatedTo = clock.t + 8 * 3_600_000;
   creds.rotate(rotatedTo);
-  const rep = activator.reportClaudeResult(claim.claimId, { ok: true, durationMs: 9000 });
-  assert.equal(rep.recorded, true);
+  const rep = await activator.report('claude', claim.claimId, { ok: true, durationMs: 9000 });
+  assert.deepEqual(rep, { ok: true, accepted: true, recorded: true, refreshed: true });
   const ev = events.list({ type: 'token_refresh' })[0];
   assert.equal(ev.ok, true);
   assert.equal(ev.trigger, 'margin');
@@ -436,22 +436,22 @@ test('token 哨兵: CLI 惰性刷新未轮换（margin）→ 非失败 no-op，�
   const activator = makeSentinelActivator(clock, probe, events, creds);
 
   await activator.tick();
-  const claim = activator.claimClaudeActivation();
+  const claim = await activator.claim('claude');
   assert.equal(claim.task, 'token-refresh');
 
   // rc 0 但凭据未轮换（token 未到真过期点，CLI 不会主动刷新）
-  const rep = activator.reportClaudeResult(claim.claimId, { ok: true, durationMs: 8000 });
-  assert.equal(rep.recorded, true);
+  const rep = await activator.report('claude', claim.claimId, { ok: true, durationMs: 8000 });
+  assert.equal(rep.accepted, true);
   const ev = events.list({ type: 'token_refresh' })[0];
   assert.equal(ev.ok, true);
   assert.equal(ev.refreshed, false);
   // no-op 后不再立即重领：nextAttemptAt = 真过期时刻
   clock.t = expires - 60_000;
   await activator.tick();
-  assert.equal(activator.claimClaudeActivation().due, false);
+  assert.equal((await activator.claim('claude')).due, false);
   clock.t = expires + 1_000;
   await activator.tick();
-  const again = activator.claimClaudeActivation();
+  const again = await activator.claim('claude');
   assert.equal(again.due, true);
   assert.equal(again.task, 'token-refresh');
   assert.equal(again.trigger, 'expired');
@@ -466,19 +466,19 @@ test('token 哨兵: 凭据已过期 → expired 触发；rc 非零 → 失败退
   const activator = makeSentinelActivator(clock, probe, events, creds, { backoffStartSec: 120 });
 
   await activator.tick();
-  const claim = activator.claimClaudeActivation();
+  const claim = await activator.claim('claude');
   assert.equal(claim.task, 'token-refresh');
   assert.equal(claim.trigger, 'expired');
 
-  activator.reportClaudeResult(claim.claimId, { ok: false, error: 'cli exited 1' });
+  await activator.report('claude', claim.claimId, { ok: false, error: 'cli exited 1' });
   assert.equal(events.list({ type: 'token_refresh' })[0].ok, false);
   assert.equal(activator.snapshot().claude.tokenRefresh.state, 'backoff');
 
   // 退避期内不发放；退避期满重领（不管 giveUpAfterSec —— token 永不放弃）
   clock.t += 60_000;
-  assert.equal(activator.claimClaudeActivation().due, false);
+  assert.equal((await activator.claim('claude')).due, false);
   clock.t += 125_000;
-  const retry = activator.claimClaudeActivation();
+  const retry = await activator.claim('claude');
   assert.equal(retry.due, true);
   assert.equal(retry.task, 'token-refresh');
 });
@@ -493,12 +493,12 @@ test('token 哨兵: 反应式触发 —— 凭据 fresh 但探测 401/403 auth �
   const activator = makeSentinelActivator(clock, probe, events, creds);
 
   await activator.tick();
-  const claim = activator.claimClaudeActivation();
+  const claim = await activator.claim('claude');
   assert.equal(claim.task, 'token-refresh');
   assert.equal(claim.trigger, 'auth_error');
 
   // rc 0 但凭据未变（auth_error 触发下未轮换视为失败）→ 退避防循环
-  activator.reportClaudeResult(claim.claimId, { ok: true, durationMs: 7000 });
+  await activator.report('claude', claim.claimId, { ok: true, durationMs: 7000 });
   const ev = events.list({ type: 'token_refresh' })[0];
   assert.equal(ev.ok, false);
   assert.equal(activator.snapshot().claude.tokenRefresh.state, 'backoff');
@@ -515,13 +515,13 @@ test('token 哨兵: 激活回合优先（同刻双到期 → activate）；激�
 
   clock.t = resetMs + 5_000;
   await activator.tick();
-  const both = activator.claimClaudeActivation();
+  const both = await activator.claim('claude');
   assert.equal(both.due, true);
   assert.equal(both.task, 'activate'); // 激活优先
-  activator.reportClaudeResult(both.claimId, { ok: false, error: 'boom' });
+  await activator.report('claude', both.claimId, { ok: false, error: 'boom' });
 
   // 激活退避（120s）内：哨兵不受激活退避影响，接管 claim 通道
-  const tok = activator.claimClaudeActivation();
+  const tok = await activator.claim('claude');
   assert.equal(tok.due, true);
   assert.equal(tok.task, 'token-refresh');
 });
@@ -536,7 +536,7 @@ test('token 哨兵: 未到期且无激活窗口 → 响应 dueAt = token 到期�
   const activator = makeSentinelActivator(clock, probe, events, creds);
 
   await activator.tick();
-  const claim = activator.claimClaudeActivation();
+  const claim = await activator.claim('claude');
   assert.equal(claim.due, false);
   assert.equal(claim.reason, 'no pending reset');
   assert.equal(claim.dueAt, new Date(expires - 900_000).toISOString()); // margin 900s
@@ -553,17 +553,19 @@ test('锚点去重: 心跳 resets_at 抖动（26s 孪生锚点）不再触发第
 
   clock.t = resetMs + 5_000;
   await activator.tick();
-  const c1 = activator.claimClaudeActivation();
+  const c1 = await activator.claim('claude');
   assert.equal(c1.task, 'activate');
-  activator.reportClaudeResult(c1.claimId, { ok: true, durationMs: 500 });
+  await activator.report('claude', c1.claimId, { ok: true, durationMs: 500 });
   assert.equal(events.list({ type: 'activation' }).length, 1);
 
   // 心跳观察到的孪生锚点：reset 时刻 +26s（距上次已处理时刻 < ANCHOR_DEDUP_MS）
   setBody(claudeBody({ fiveHourResetMs: resetMs + 26_000 }));
+  await probe.refresh('claude', { force: true });
+  await activator.tick();
   clock.t += 30_000;
   await probe.refresh('claude', { force: true });
   await activator.tick();
-  const c2 = activator.claimClaudeActivation();
+  const c2 = await activator.claim('claude');
   assert.equal(c2.due, false, '孪生锚点不重复激活');
   assert.equal(events.list({ type: 'activation' }).length, 1);
   // 真·新窗口（距上次已处理 > 90s）仍正常开火
@@ -571,7 +573,110 @@ test('锚点去重: 心跳 resets_at 抖动（26s 孪生锚点）不再触发第
   clock.t += 3_600_000 + 5_000;
   await probe.refresh('claude', { force: true });
   await activator.tick();
-  const c3 = activator.claimClaudeActivation();
+  const c3 = await activator.claim('claude');
   assert.equal(c3.due, true);
   assert.equal(c3.task, 'activate');
+});
+
+test('claude cold concurrent claims select one CLI model and persist one window event', async () => {
+  const clock = { t: 1_800_000_000_000 };
+  const resetMs = clock.t - 5_000;
+  const { probe } = makeClaudeProbe(clock, { fiveHourResetMs: resetMs });
+  await probe.refresh(CLAUDE.id);
+  const provider = { ...CLAUDE, activation: { model: 'auto', cliTimeoutSec: 45 } };
+  const windowEvents = [];
+  const activator = new WindowActivator({
+    providers: [provider], quotaProbe: probe, now: () => clock.t, fetch: forbidFetch(),
+    pricing: { costFor: model => ({ input: model === 'claude-haiku-5-5' ? 1 : 10 }) },
+    windowEvents: { recordWindowEvent: event => windowEvents.push(event) },
+  });
+  const body = { models: ['claude-opus-5-5', 'claude-haiku-5-5'] };
+  const results = await Promise.all(['runner-a', 'runner-b'].map(device => activator.claim(provider.id, body, { device })));
+  const claim = results.find(result => result.due);
+  assert.equal(results.filter(result => result.due).length, 1);
+  assert.deepEqual(results.find(result => !result.due), {
+    due: false, reason: 'claim in flight', claimExpiresAt: new Date(clock.t + 75_000).toISOString(),
+  });
+  assert.match(claim.claimId, /^cl-[a-z0-9]+-[a-f0-9]{16}$/);
+  assert.equal(claim.model, 'claude-haiku-5-5');
+  assert.equal(claim.timeoutSec, 45);
+  const owner = { device: results[0].due ? 'runner-a' : 'runner-b' };
+  assert.deepEqual(await activator.report(provider.id, claim.claimId, { ok: true }, owner), { ok: true, accepted: true, recorded: true });
+  assert.deepEqual(windowEvents, [{ providerId: provider.id, eventType: 'activation', windowKey: '5h',
+    resetAtMs: resetMs, tsMs: clock.t, ok: true, meta: { model: claim.model } }]);
+});
+
+test('claude invalid activation deduplicates notices and does not starve the token sentinel', async () => {
+  const clock = { t: 1_800_000_000_000 };
+  const { probe } = makeClaudeProbe(clock, { fiveHourResetMs: clock.t - 5_000 });
+  await probe.refresh(CLAUDE.id);
+  const creds = credsRef(clock.t + 5 * 3_600_000);
+  const provider = { ...CLAUDE, activation: { model: 'auto' } };
+  const events = new EventLog();
+  const activator = new WindowActivator({ providers: [provider], quotaProbe: probe, events,
+    readCreds: creds.reader, now: () => clock.t, fetch: forbidFetch() });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await activator.claim(provider.id, { models: ['gemini-other'] });
+    assert.equal(result.reason, 'activation_model_invalid');
+    assert.equal(result.detail, 'no_eligible_text_model');
+  }
+  assert.deepEqual(activator.snapshot().claude.modelInvalid, { model: null, reason: 'no_eligible_text_model' });
+  assert.equal(events.list({ type: 'activation_model_invalid' }).length, 1);
+  creds.rotate(clock.t - 1);
+  const claim = await activator.claim(provider.id);
+  assert.equal(claim.task, 'token-refresh');
+  assert.equal(claim.model, null);
+  assert.equal(activator.snapshot().claude.failures, 0);
+});
+
+test('claude disable wins against a cold claim', async () => {
+  const clock = { t: 1_800_000_000_000 };
+  const { probe } = makeClaudeProbe(clock, { fiveHourResetMs: clock.t - 5_000 });
+  await probe.refresh(CLAUDE.id);
+  const activator = makeActivator(clock, probe, new EventLog());
+  const pending = activator.claim(CLAUDE.id);
+  activator.updateProviders([{ ...CLAUDE, enabled: false }]);
+  assert.deepEqual(await pending, { status: 404, body: { error: 'unknown or non-delegated provider' } });
+  assert.equal(activator.hasInFlightClaim(CLAUDE.id), false);
+});
+
+test('claude quota cap blocks both activation and the token sentinel', async () => {
+  const clock = { t: 1_800_000_000_000 };
+  const { probe } = makeClaudeProbe(clock, { fiveHourResetMs: clock.t - 5_000, weeklyUsed: 100 });
+  await probe.refresh(CLAUDE.id);
+  const creds = credsRef(clock.t - 1);
+  const activator = makeSentinelActivator(clock, probe, new EventLog(), creds);
+  assert.deepEqual(await activator.claim(CLAUDE.id, {}, { authRole: 'collector' }), { status: 403, body: { error: 'forbidden' } });
+  const claim = await activator.claim(CLAUDE.id);
+  assert.equal(claim.due, false);
+  assert.equal(claim.reason, 'quota_exhausted');
+  assert.equal(activator.hasInFlightClaim(CLAUDE.id), false);
+});
+
+test('claude global activation disable blocks claims and shows an inactive snapshot', async () => {
+  const clock = { t: 1_800_000_000_000 };
+  const { probe } = makeClaudeProbe(clock, { fiveHourResetMs: clock.t - 5_000 });
+  await probe.refresh(CLAUDE.id);
+  const activator = makeActivator(clock, probe, new EventLog(), { enabled: false });
+  assert.deepEqual(await activator.claim(CLAUDE.id), { due: false, reason: 'disabled' });
+  assert.deepEqual(activator.snapshot().claude, { active: false, reason: 'disabled' });
+});
+
+test('claude report acknowledges once and retains its anchor when the window event write fails', async () => {
+  const clock = { t: 1_800_000_000_000 };
+  const { probe } = makeClaudeProbe(clock, { fiveHourResetMs: clock.t - 5_000 });
+  await probe.refresh(CLAUDE.id);
+  const events = new EventLog();
+  const activator = makeActivator(clock, probe, events);
+  let writes = 0;
+  activator.windowEvents = { recordWindowEvent: () => { writes++; throw new Error('SQLite write failed'); } };
+  const claim = await activator.claim(CLAUDE.id);
+  assert.equal(claim.due, true);
+  activator.cfg.enabled = false;
+  assert.deepEqual(await activator.report(CLAUDE.id, claim.claimId, { ok: true }), { ok: true, accepted: true, recorded: true });
+  assert.deepEqual(await activator.report(CLAUDE.id, claim.claimId, { ok: true }),
+    { ok: false, accepted: false, recorded: false, reason: 'unknown claim' });
+  assert.equal(writes, 1);
+  assert.deepEqual(events.list({ type: 'activation' }).map(event => event.ok), [true]);
+  assert.equal(probe.bestFiveHourReset(CLAUDE.id).resetMs, clock.t + CLAUDE_WINDOW_MS + ACTIVATION_ANCHOR_PAD_MS);
 });

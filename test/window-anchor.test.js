@@ -79,8 +79,9 @@ test('activator: successful activation retains the next window anchor locally', 
     await probe.refresh(PROVIDER.id);
 
     const activator = new WindowActivator({
-      providers: [PROVIDER],
-      jobs: { activate: { model: 'glm-5.3-flash', delaySec: 60 } },
+      providers: [{ ...PROVIDER, activation: { enabled: true } }],
+      jobs: { activate: { delaySec: 60 } },
+      pricing: { typeFor: () => 'chat' },
       quotaProbe: probe,
       events: new EventLog(),
       fetch: async () => new Response('{"choices":[{"message":{"content":"ok"}}]}', { status: 200 }),

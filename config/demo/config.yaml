@@ -18,15 +18,17 @@ gateway:
 
 providers:
   - id: glm-coding
-    type: glm
+    driver: glm
     displayName: GLM Coding
     badge: Coding Plan · Pro
+    activation:
+      model: glm-5.3
     baseUrl: https://open.bigmodel.cn/api/coding/paas/v4/chat/completions
     apiKeyRef: env:MODEL_GATEWAY_DEMO_GLM_KEY
     models:
       - glm-5.3
   - id: deepseek
-    type: openai
+    driver: deepseek
     displayName: DeepSeek
     badge: API
     baseUrl: https://api.deepseek.com/chat/completions
@@ -35,7 +37,7 @@ providers:
       - deepseek-v4-pro
       - deepseek-flash
   - id: openrouter
-    type: openai
+    driver: openai
     displayName: OpenRouter
     badge: API
     baseUrl: https://openrouter.ai/api/v1/chat/completions
@@ -46,38 +48,38 @@ providers:
     fallbackModelMap:
       glm-5.3: gpt-6-luna
   - id: codex
-    type: codex
+    driver: codex
     displayName: Codex
     badge: Pro
+    activation:
+      model: gpt-6-luna
+    addons:
+      resetForecast:
+        enabled: true  # Demo runtime suppresses outbound jobs.
     models:
       - gpt-6-sol
       - gpt-6-luna
 
-claude:
-  enabled: true
-  displayName: Claude
-  badge: Max
-  credentialFile: ./config/demo/secrets/claude-credentials.json
-  sessionDir: ./config/demo/sessions
-  models:
-    - claude-sonnet-5-5
-    - claude-haiku-5-5
+  - id: claude
+    driver: claude
+    displayName: Claude
+    badge: Max
+    credentialFile: ./config/demo/secrets/claude-credentials.json
+    sessionDir: ./config/demo/sessions
+    activation:
+      model: claude-haiku-5-5
+    models:
+      - claude-sonnet-5-5
+      - claude-haiku-5-5
 
 jobs:
   probe:
     enabled: true
   activate:
     enabled: true
-    model: glm-5.3
-    codexModel: gpt-6-luna
-    claudeModel: claude-haiku-5-5
   modelGuard:
     enabled: true
     dryRun: true
-
-# Enabled in config so tests exercise demo's runtime suppression of outbound jobs.
-codexResetForecast:
-  enabled: true
 
 topology:
   appGroups:

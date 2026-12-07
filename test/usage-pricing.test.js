@@ -94,7 +94,7 @@ test('PricingStore: 上游拉取失败不致命，保留旧数据', async () => 
 
 test('config: pricing 覆盖校验与归一化', () => {
   const base = {
-    providers: [{ id: 'p', type: 'openai', baseUrl: 'https://x.test/chat/completions', apiKeyRef: 'env:K', models: ['m1'] }],
+    providers: [{ id: 'p', driver: 'openai', baseUrl: 'https://x.test/chat/completions', apiKeyRef: 'env:K', models: ['m1'] }],
     gateway: { keys: ['k'] },
     jobs: { activate: { enabled: false } },
   };
@@ -147,5 +147,67 @@ test('pricing: 成功刷新落盘，新实例冷启动可从缓存加载', async
   assert.equal(s2.costFor('glm-x')?.input, 1, '缓存定价可用');
   assert.ok(s2.lastError, '上游失败被记录');
   s2.stop();
+});
+
+test('PricingStore: planModelsdev（zai-coding-plan）补录主源未上架模型元数据，不覆盖主源价格且不写入 0/0', async () => {
+  const s = new PricingStore({
+    fetchFn: async () => ({ ok: true, json: async () => ({
+      zai: { models: {
+        'glm-5.3': { name: 'GLM-5.3', cost: { input: 1.4, output: 4.4 }, modalities: { input: ['text'] }, limit: { context: 1000000, output: 131072 } },
+      } },
+      'zai-coding-plan': { models: {
+        'glm-5.3': { name: 'GLM-5.3-Plan', cost: { input: 0, output: 0 }, modalities: { input: ['text', 'image'] } },
+        'glm-5.4': { name: 'GLM-5.4', cost: { input: 0, output: 0 }, modalities: { input: ['text', 'image', 'video', 'pdf'] }, limit: { context: 1000000, output: 131072 } },
+      } },
+    }) }),
+  }).start();
+  await s.ready;
+  // 主源已有模型：名称、能力、价格均不被套餐源覆盖
+  assert.equal(s.nameFor('glm-5.3'), 'GLM-5.3');
+  assert.deepEqual(s.modalitiesFor('glm-5.3'), ['text']);
+  assert.deepEqual(s.costFor('glm-5.3'), { input: 1.4, output: 4.4, cacheRead: 0, cacheWrite: 0 });
+  // 仅套餐源存在的 glm-5.4：名称/能力/上下文完整收录，0/0 不进 byModel
+  assert.equal(s.nameFor('glm-5.4'), 'GLM-5.4');
+  assert.deepEqual(s.modalitiesFor('glm-5.4'), ['text', 'image', 'video', 'pdf']);
+  assert.deepEqual(s.limitsFor('glm-5.4'), { context: 1000000, output: 131072 });
+  assert.equal(s.costFor('glm-5.4'), null);
+  s.stop();
+});
+
+// ── 驱动清单接线（MG93）：modelsDevProviders / planModelsDevProviders 来自 src/providers 驱动 ──
+
+test('PricingStore: 主源/套餐源 provider 清单来自驱动清单（zai/zhipuai/alibaba 主源 + zai/zhipuai-coding-plan 套餐源）', async () => {
+  // models.dev 形态：主源 zai/zhipuai/alibaba + 套餐源 zai-coding-plan/zhipuai-coding-plan。
+  // 旧实现只收 FAMILIES+EXTRA（漏 zhipuai/alibaba），驱动清单化后应全量收录。
+  const api = {
+    zai: { models: { 'glm-5.3': { name: 'GLM-5.3', cost: { input: 1.4, output: 4.4 } } } },
+    zhipuai: { models: { 'glm-4.5-air': { name: 'GLM-4.5-Air', cost: { input: 0.1, output: 0.4 } } } },
+    alibaba: { models: { 'qwen-max': { name: 'Qwen Max', cost: { input: 1.2, output: 6 } } } },
+    'zai-coding-plan': { models: { 'glm-5.4': { name: 'GLM-5.4', cost: { input: 0, output: 0 }, modalities: { input: ['text', 'image'] } } } },
+    'zhipuai-coding-plan': { models: { 'glm-5.5': { name: 'GLM-5.5', cost: { input: 0, output: 0 }, modalities: { input: ['text'] } } } },
+  };
+  const s = new PricingStore({ fetchFn: async () => ({ ok: true, json: async () => api }) }).start();
+  await s.ready;
+  // 主源（驱动 modelsDevProviders：zai/zhipuai/deepseek/openai/anthropic/google/alibaba）
+  assert.deepEqual(s.costFor('glm-5.3'), { input: 1.4, output: 4.4, cacheRead: 0, cacheWrite: 0 });
+  assert.deepEqual(s.costFor('glm-4.5-air'), { input: 0.1, output: 0.4, cacheRead: 0, cacheWrite: 0 });
+  assert.deepEqual(s.costFor('qwen-max'), { input: 1.2, output: 6, cacheRead: 0, cacheWrite: 0 });
+  assert.equal(s.nameFor('qwen-max'), 'Qwen Max');
+  // 套餐源（驱动 planModelsDevProviders）：补录元数据，0/0 不进 byModel
+  assert.equal(s.nameFor('glm-5.4'), 'GLM-5.4');
+  assert.deepEqual(s.modalitiesFor('glm-5.4'), ['text', 'image']);
+  assert.equal(s.costFor('glm-5.4'), null);
+  assert.equal(s.nameFor('glm-5.5'), 'GLM-5.5');
+  assert.equal(s.costFor('glm-5.5'), null);
+  s.stop();
+});
+
+test('架构不变式：src/monitor/pricing.js 不得 import ../ops/ 或 ../gateway/（monitor → ops 跨层依赖禁止）', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../src/monitor/pricing.js', import.meta.url), 'utf8');
+  const offenders = [...src.matchAll(new RegExp(String.raw`import[^;\"']*[\"'](\.\./(?:ops|gateway)/[^\"']+)[\"']`, 'g'))].map((m) => m[1]);
+  assert.deepEqual(offenders, [], `pricing.js 必须从 src/providers 取常量与清单（发现：${offenders.join(', ')}））`);
+  assert.ok(src.includes("from '../providers/shared/models-dev.js'"), 'MODELS_DEV_URL 改自 providers/shared/models-dev.js');
+  assert.ok(src.includes("from '../providers/index.js'"), 'listManifests 改自 providers/index.js');
 });
 

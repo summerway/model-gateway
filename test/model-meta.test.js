@@ -16,9 +16,10 @@ const VALID = {
   providers: [
     {
       id: 'glm',
-      type: 'glm',
+      driver: 'glm',
       baseUrl: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
       apiKeyRef: 'env:GLM_KEY',
+      activation: { model: 'glm-5.3' },
       models: [
         { id: 'glm-5.3', modalities: ['text'], visionRouting: { strategy: 'reroute', target: 'glm-5.3-flash' } },
         { id: 'glm-5.3-flash', modalities: ['text', 'image'] },
@@ -26,11 +27,10 @@ const VALID = {
     },
     {
       id: 'codex',
-      type: 'codex',
+      driver: 'codex',
       models: ['gpt-6.1-terra'],
     },
   ],
-  jobs: { activate: { model: 'glm-5.3' } },
 };
 
 /** models.dev 假 api.json：只覆盖 zai/openai（FAMILIES 扫描域）。 */

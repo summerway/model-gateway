@@ -214,22 +214,38 @@
         "additionalProperties": false,
         "required": [
           "id",
-          "type",
-          "models"
+          "driver"
         ],
         "properties": {
           "id": {
             "type": "string",
             "minLength": 1
           },
-          "type": {
+          "driver": {
             "enum": [
-              "openai",
               "glm",
-              "anthropic",
-              "codex"
-            ],
-            "description": "openai=通用 OpenAI 兼容；glm=智谱（额度探测与 5h 激活）；codex=ChatGPT OAuth（凭据在 config/secrets/codex.json）"
+              "deepseek",
+              "openai",
+              "codex",
+              "claude",
+              "dashscope",
+              "gemini"
+            ]
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "plan": {
+            "type": "string",
+            "minLength": 1
+          },
+          "desc": {
+            "type": "string",
+            "minLength": 1
+          },
+          "timeoutSec": {
+            "$ref": "#/$defs/jobBackoff/timeoutSec"
           },
           "displayName": {
             "type": "string",
@@ -241,7 +257,7 @@
           },
           "baseUrl": {
             "$ref": "#/$defs/httpUrl",
-            "description": "非 codex 必填，须以 /chat/completions 结尾；codex 可选覆盖 backend"
+            "description": "glm / deepseek / openai 须以 /chat/completions 结尾；codex 可选覆盖 backend"
           },
           "anthropicBaseUrl": {
             "$ref": "#/$defs/httpUrl",
@@ -249,7 +265,7 @@
           },
           "apiKeyRef": {
             "$ref": "#/$defs/envRef",
-            "description": "非 codex 必填"
+            "description": "glm / deepseek / openai / dashscope 使用的凭据引用"
           },
           "originator": {
             "type": "string",
@@ -257,7 +273,6 @@
           },
           "models": {
             "type": "array",
-            "minItems": 1,
             "items": {
               "$ref": "#/$defs/modelEntry"
             }
@@ -268,101 +283,92 @@
             "additionalProperties": {
               "$ref": "#/$defs/modelId"
             }
-          }
-        }
-      }
-    },
-    "claude": {
-      "type": "object",
-      "additionalProperties": false,
-      "description": "Claude 订阅只读监控 + 5h 激活 + 会话用量同步；不进路由目录",
-      "properties": {
-        "enabled": {
-          "type": "boolean",
-          "default": true
-        },
-        "credentialFile": {
-          "type": "string",
-          "description": "只读挂载的 .credentials.json（网关永不写回）"
-        },
-        "sessionDir": {
-          "type": "string",
-          "description": "Claude Code projects 目录（observed 用量同步，设备 nas）"
-        },
-        "displayName": {
-          "type": "string"
-        },
-        "badge": {
-          "type": "string"
-        },
-        "models": {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "$ref": "#/$defs/modelId"
           },
-          "description": "展示位模型（routable:false）"
-        }
-      }
-    },
-    "imageGeneration": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "provider",
-        "model"
-      ],
-      "properties": {
-        "provider": {
-          "type": "string",
-          "description": "必须是 type:codex 的 provider id"
-        },
-        "model": {
-          "$ref": "#/$defs/modelId",
-          "description": "models.dev 中 type=image 的模型"
-        }
-      }
-    },
-    "embeddings": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "type",
-        "apiKeyRef",
-        "workspaceIdRef",
-        "models"
-      ],
-      "properties": {
-        "type": {
-          "const": "dashscope"
-        },
-        "apiKeyRef": {
-          "$ref": "#/$defs/envRef"
-        },
-        "workspaceIdRef": {
-          "$ref": "#/$defs/envRef"
-        },
-        "region": {
-          "type": "string",
-          "default": "cn-beijing"
-        },
-        "models": {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "$ref": "#/$defs/modelId"
+          "credentialFile": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Claude 只读挂载的 .credentials.json（网关永不写回）"
+          },
+          "sessionDir": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Claude Code projects 目录"
+          },
+          "workspaceIdRef": {
+            "$ref": "#/$defs/envRef"
+          },
+          "region": {
+            "type": "string",
+            "minLength": 1,
+            "default": "cn-beijing"
+          },
+          "activation": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "model": { "$ref": "#/$defs/modelId" },
+              "fallbackModel": { "$ref": "#/$defs/modelId" },
+              "cliTimeoutSec": { "type": "number", "exclusiveMinimum": 0 },
+              "tokenRefreshMarginSec": { "type": "number", "minimum": 0 }
+            }
+          },
+          "observed": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": { "type": "boolean" }
+            }
+          },
+          "endpoints": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "images": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["model"],
+                "properties": {
+                  "model": { "$ref": "#/$defs/modelId" },
+                  "size": { "type": "string", "minLength": 1 },
+                  "quality": { "type": "string", "minLength": 1 },
+                  "budgetPerDay": { "type": "integer", "minimum": 1 }
+                }
+              },
+              "embeddings": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "defaultDimensions": { "type": "integer", "minimum": 1 },
+                  "batchSize": { "type": "integer", "minimum": 1 }
+                }
+              }
+            }
+          },
+          "addons": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "resetForecast": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": { "type": "boolean", "default": true },
+                  "url": { "$ref": "#/$defs/httpUrl" },
+                  "intervalSec": { "type": "number", "minimum": 1 },
+                  "timeoutSec": { "type": "number", "exclusiveMinimum": 0 }
+                }
+              }
+            }
+          },
+          "quota": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "balanceAccessKeyIdRef": { "$ref": "#/$defs/envRef" },
+              "balanceAccessKeySecretRef": { "$ref": "#/$defs/envRef" }
+            }
           }
-        },
-        "defaultDimensions": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "balanceAccessKeyIdRef": {
-          "$ref": "#/$defs/envRef",
-          "description": "可选：阿里云 BSS 只读 AK（卡片余额）"
-        },
-        "balanceAccessKeySecretRef": {
-          "$ref": "#/$defs/envRef"
         }
       }
     },
@@ -382,18 +388,24 @@
             "intervalSec": {
               "type": "number",
               "minimum": 1,
-              "default": 300
+              "default": 180
             },
             "cacheTtlSec": {
               "type": "number",
               "minimum": 0,
-              "default": 300
+              "default": 180
             },
             "backoffStartSec": {
               "$ref": "#/$defs/jobBackoff/backoffStartSec"
             },
             "backoffMaxSec": {
-              "$ref": "#/$defs/jobBackoff/backoffMaxSec"
+              "$ref": "#/$defs/jobBackoff/backoffMaxSec",
+              "default": 300
+            },
+            "authBackoffSec": {
+              "type": "integer",
+              "minimum": 60,
+              "default": 900
             },
             "timeoutSec": {
               "$ref": "#/$defs/jobBackoff/timeoutSec"
@@ -403,7 +415,7 @@
         "activate": {
           "type": "object",
           "additionalProperties": false,
-          "description": "5h 窗口激活（GLM / Codex 直发，Claude 委托真 CLI 执行器）；单次最小请求、失败退避",
+          "description": "5h 窗口激活（GLM / Codex 直发，Claude / Gemini 委托真 CLI 执行器）；单次最小请求、失败退避",
           "properties": {
             "enabled": {
               "type": "boolean"
@@ -411,16 +423,6 @@
             "delaySec": {
               "type": "number",
               "minimum": 0
-            },
-            "model": {
-              "$ref": "#/$defs/modelId",
-              "description": "启用时必填（GLM 激活模型）"
-            },
-            "codexModel": {
-              "$ref": "#/$defs/modelId"
-            },
-            "claudeModel": {
-              "$ref": "#/$defs/modelId"
             },
             "maxTokens": {
               "type": "integer",
@@ -447,14 +449,6 @@
             },
             "claudeRunner": {
               "const": "host-cli"
-            },
-            "claudeCliTimeoutSec": {
-              "type": "number",
-              "minimum": 1
-            },
-            "claudeTokenRefreshMarginSec": {
-              "type": "number",
-              "minimum": 0
             }
           }
         },
@@ -598,24 +592,6 @@
         }
       }
     },
-    "codexResetForecast": {
-      "type": "object",
-      "additionalProperties": false,
-      "description": "codex-reset.com 重置预测（纯展示）",
-      "properties": {
-        "enabled": {
-          "type": "boolean",
-          "default": true
-        },
-        "url": {
-          "$ref": "#/$defs/httpUrl"
-        },
-        "intervalSec": {
-          "type": "number",
-          "minimum": 1
-        }
-      }
-    },
     "observedUsage": {
       "type": "object",
       "additionalProperties": false,
@@ -677,8 +653,15 @@
           "description": "看板登录口令"
         },
         "public": {
-          "type": "boolean",
-          "description": "token 模式下看板免登录：页面与只读数据公开；Inbox 操作仅限内网（按 X-Real-IP 判定）"
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "const": "private"
+            }
+          ],
+          "description": "token 模式下看板免登录：true 时页面与只读数据公网开放，'private' 时仅放行内网/WireGuard 来源（反代后按 X-Real-IP 判定）；Inbox 等写操作均仅限内网"
         }
       }
     },
@@ -798,7 +781,8 @@
         "intervalSec": {
           "type": "integer",
           "minimum": 30,
-          "default": 600
+          "default": 60,
+          "description": "distribution.json 重读间隔（秒，缺省 60）"
         }
       }
     }

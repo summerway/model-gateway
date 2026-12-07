@@ -26,7 +26,7 @@ function help() {
   init [--config-dir D] [--data-dir D] [--force]   初始化配置与数据目录（生成最小可用配置）
   start [--config-dir D] [--data-dir D]            启动网关
   config check [path]                              校验配置文件（缺省 <配置目录>/config.json）
-  config migrate [dir]                             YAML 配置迁移为 JSON（Admin API 写配置需要 JSON）
+  config migrate [path-or-dir] [--dry-run]           迁移旧配置为统一 JSON（Admin API 需要 JSON）
   api <METHOD> <path> [--data @file|-|<json>]      调用 Admin API（path 缺省补 /admin/v1，输出原始 JSON）
   collect [--once] [--device N] [--env-file F] [--sources=codex,claude-code]
                                                    采集本机 Claude Code / Codex 订阅用量
@@ -85,7 +85,7 @@ function minimalConfig() {
     providers: [
       {
         id: 'openai',
-        type: 'openai',
+        driver: 'openai',
         baseUrl: 'https://api.openai.com/v1/chat/completions',
         apiKeyRef: 'env:OPENAI_API_KEY',
         models: ['gpt-6-luna'],
@@ -200,9 +200,18 @@ function cmdConfigCheck(opts) {
 }
 
 async function cmdConfigMigrate(opts) {
-  const configDir = opts.rest[2] ?? dirs(opts).configDir;
+  const args = opts.rest.slice(2);
+  const dryRun = args.includes('--dry-run');
+  const positional = args.filter(arg => arg !== '--dry-run');
+  const path = positional[0] ?? dirs(opts).configDir;
   const { migrateConfig } = await import('../scripts/config-migrate.js');
-  try { migrateConfig(configDir); return 0; }
+  try {
+    if (positional.length > 1 || positional[0]?.startsWith('-')) throw new Error('用法: config migrate [path-or-dir] [--dry-run]');
+    const { source, target, backup, migrated, notices } = migrateConfig(path, { dryRun });
+    for (const notice of notices) console.error(notice);
+    console.log(dryRun ? JSON.stringify(migrated, null, 2) : `Migrated ${source} → ${target}; backup: ${backup}`);
+    return 0;
+  }
   catch (err) { console.error(`✖ ${err.message}`); return 1; }
 }
 

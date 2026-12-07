@@ -1,81 +1,75 @@
 // quota-probe.js — periodic official-quota probe (OLP pattern).
-// Per provider (type: glm → 5h/weekly usage monitor; DeepSeek openai-compat
-// → prepaid balance /user/balance):
-//   - probe every intervalSec (default 300s)
-//   - success result cached cacheTtlSec (default 300s) — force refresh bypasses cache
-//   - failure → exponential backoff backoffStartSec → backoffMaxSec (60 → 3600)
+// Per provider with an active quota driver:
+//   - probe every intervalSec (default 180s)
+//   - success result cached cacheTtlSec (default 180s) — force refresh bypasses cache
+//   - failure → exponential backoff (60 → 300s), Retry-After for 429, or 900s for auth
 //   - on failure the last successful snapshot stays visible with stale: true
 // Exposes snapshot() for GET /internal/quota and nextReset info for the
 // window activator. Timerless by default: tick() is idempotent and safe to
 // call from a single setInterval loop owned by the caller.
 
-import { probeGlmQuota, glmQuotaBase } from '../glm-quota.js';
-import { probeDeepseekBalance, deepseekBalanceBase, isDeepseekProvider } from '../deepseek-quota.js';
-import { probeCodexUsage, codexQuotaBase } from '../codex-quota.js';
-import { probeClaudeUsage, CLAUDE_API_BASE } from '../claude-quota.js';
-import { probeAliyunBalance, BSS_API_BASE } from '../aliyun-bss.js';
 import { resolveRef } from '../../config.js';
+import { getManifest, loadQuotaDriver } from '../../providers/index.js';
 
 const DEFAULTS = {
   enabled: true,
-  intervalSec: 300,
-  cacheTtlSec: 300,
+  intervalSec: 180,
+  cacheTtlSec: 180,
   backoffStartSec: 60,
-  backoffMaxSec: 3600,
+  backoffMaxSec: 300,
+  authBackoffSec: 900,
   timeoutSec: 15,
 };
+const MAX_RETRY_AFTER_MS = 365 * 24 * 3600 * 1000;
+const MAX_DATE_MS = 8.64e15;
+
+function safeIso(ms) {
+  return Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS ? new Date(ms).toISOString() : null;
+}
+
+function driverOf(provider) {
+  return provider.driver ?? provider.type;
+}
+
+function credentialGeneration(runtime) {
+  if (typeof runtime?.generation === 'number') return runtime.generation;
+  return typeof runtime?.tokenManager?.generation === 'number' ? runtime.tokenManager.generation : null;
+}
 
 export class QuotaProbe {
   /**
    * @param {object} opts
-   * @param {Array} opts.providers - catalog providers (type:'glm' + DeepSeek
-   *   openai-compat providers with api.deepseek.com baseUrl are probed)
+   * @param {Array} opts.providers - unified catalog providers
    * @param {object} opts.jobs - config.jobs.probe
    * @param {object} opts.events - EventLog
    * @param {object} [opts.registry] - codex provider registry (tokenManager access)
-   * @param {object} [opts.embeddings] - config.embeddings（可选）：配齐
-   *   balanceAccessKeyIdRef/balanceAccessKeySecretRef 时合成 dashscope 余额探测条目
    * @param {Function} [opts.fetch] - injectable fetch (tests)
    * @param {{readFileSync: Function}} [opts.fs] - injectable fs (claude credentials, tests)
    * @param {() => number} [opts.now] - injectable clock (tests)
    */
-  constructor({ providers, jobs = {}, events, registry, embeddings, fetch: fetchFn, fs, now } = {}) {
+  constructor({ providers, jobs = {}, events, registry, fetch: fetchFn, fs, now, windowEvents, jitter = Math.random } = {}) {
     this.cfg = { ...DEFAULTS, ...(jobs?.probe ?? jobs ?? {}) };
-    this.providers = providers.filter((p) => p.type === 'glm' || isDeepseekProvider(p) || p.type === 'codex' || p.type === 'claude');
-    // 向量展示位余额探测（dashscope）：阿里云 BSS 只读 AK 配齐才入列 —— 两 ref
-    // 是可选配置，未配/解析失败时展示位维持静态声明（无余额区块）。凭据在构造
-    // 时解析（与 glm/deepseek 的 apiKeyRef 现取不同：BSS AK 不随轮换热变）。
-    this.embeddings = null;
-    if (embeddings?.balanceAccessKeyIdRef && embeddings?.balanceAccessKeySecretRef) {
-      const akId = resolveRef(embeddings.balanceAccessKeyIdRef);
-      const akSecret = resolveRef(embeddings.balanceAccessKeySecretRef);
-      if (akId && akSecret) {
-        this.embeddings = { accessKeyId: akId, accessKeySecret: akSecret };
-        this.providers = [...this.providers, { id: 'dashscope', type: 'dashscope', displayName: '阿里云百炼' }];
-      }
-    }
+    this.providers = providers.filter(provider => {
+      const driver = driverOf(provider);
+      if (provider.enabled === false || getManifest(driver)?.capabilities.quota?.source !== 'active-probe') return false;
+      if (driver !== 'dashscope') return true;
+      return Boolean(resolveRef(provider.quota?.balanceAccessKeyIdRef ?? provider.balanceAccessKeyIdRef)
+        && resolveRef(provider.quota?.balanceAccessKeySecretRef ?? provider.balanceAccessKeySecretRef));
+    });
     this.events = events;
+    this.windowEvents = windowEvents;
     this.registry = registry ?? null;
     this.fetchFn = fetchFn ?? globalThis.fetch;
     this.fs = fs ?? null;
     this.now = now ?? Date.now;
+    this.jitter = jitter;
     // providerId -> state
     this.state = new Map();
-    for (const p of this.providers) {
-      const deepseek = isDeepseekProvider(p);
-      const kind = p.type === 'codex' ? 'codex' : p.type === 'claude' ? 'claude' : p.type === 'dashscope' ? 'aliyun' : (deepseek ? 'deepseek' : 'glm');
-      this.state.set(p.id, {
-        providerId: p.id,
-        kind,
-        quotaBase: kind === 'codex'
-          ? codexQuotaBase()
-          : kind === 'claude'
-            ? CLAUDE_API_BASE
-            : kind === 'aliyun'
-              ? BSS_API_BASE
-              : kind === 'deepseek'
-                ? deepseekBalanceBase(p.baseUrl)
-                : glmQuotaBase(p.baseUrl),
+    for (const provider of this.providers) {
+      this.state.set(provider.id, {
+        providerId: provider.id,
+        driver: driverOf(provider),
+        quotaBase: null,
         snapshot: null, // last successful result (may be stale)
         lastFiveHourReset: null, // retained across GLM snapshots with no nextResetTime
         localAnchor: null, // activation-derived anchor (now+5h); bridges GLM reporting lag/idle windows
@@ -85,7 +79,11 @@ export class QuotaProbe {
         failures: 0, // consecutive failure count
         lastError: null,
         lastErrorAt: null,
+        lastCredentialGeneration: null,
+        lastAuthErrorGen: null,
+        rateLimitedUntil: null,
         inFlight: null, // promise dedupe
+        inFlightGen: null,
       });
     }
     this.timer = null;
@@ -110,22 +108,48 @@ export class QuotaProbe {
   }
 
   /**
-   * Advance the probe cycle. For each provider: skip when in-flight, cached
-   * (not expired), or backing off. Calls forceRefresh for due providers.
+   * Advance the probe cycle, reusing in-flight probes for the current generation.
    */
   async tick({ force = false } = {}) {
-    const t = this.now();
     const jobs = [];
-    for (const [id, st] of this.state) {
-      if (st.inFlight) continue;
-      if (!force) {
-        if (st.snapshot && st.expiresAt !== null && st.expiresAt > t) continue; // cached
-        if (st.nextAttemptAt > t) continue; // backoff / pacing
-      }
+    for (const id of this.state.keys()) {
       jobs.push(this.refresh(id, { force }));
     }
     await Promise.allSettled(jobs);
     return this.snapshot();
+  }
+
+  #runtime(providerId) {
+    try {
+      const entry = this.registry?.get?.(providerId);
+      return entry?.runtime ?? entry;
+    } catch {
+      return null;
+    }
+  }
+
+  async #syncCredentialGeneration(st) {
+    const runtime = this.#runtime(st.providerId);
+    if (typeof runtime?.syncFromDisk === 'function') {
+      await runtime.syncFromDisk().catch(() => {});
+    }
+    const gen = credentialGeneration(runtime);
+    if (gen === null) return false;
+    const changed = gen !== st.lastCredentialGeneration;
+    st.lastCredentialGeneration = gen;
+    if (changed) {
+      st.failures = 0;
+      st.nextAttemptAt = 0;
+      st.expiresAt = null;
+      st.snapshot = null;
+      st.lastError = null;
+      st.lastErrorAt = null;
+      st.lastAuthErrorGen = null;
+      st.rateLimitedUntil = null;
+      st.inFlight = null;
+      st.inFlightGen = null;
+    }
+    return changed;
   }
 
   /**
@@ -135,89 +159,53 @@ export class QuotaProbe {
   async refresh(providerId, { force = false } = {}) {
     const st = this.state.get(providerId);
     if (!st) throw new Error(`unknown provider ${providerId}`);
-    if (st.inFlight) return st.inFlight;
-
+    await this.#syncCredentialGeneration(st);
+    const startGen = st.lastCredentialGeneration;
     const t0 = this.now();
+    // F-19：上游 429 Retry-After 窗口内连 force 也不再打上游（手动连点/面板刷新
+    // 不得轰炸限流上游）；凭据代际变更已在上面清掉 rateLimitedUntil，换号后立即恢复探测。
+    if (st.rateLimitedUntil && st.rateLimitedUntil > t0) {
+      return st.snapshot ?? { stale: true, providerId, rateLimitedUntil: safeIso(st.rateLimitedUntil) };
+    }
+    if (st.inFlight && st.inFlightGen === startGen) return st.inFlight;
+
     if (!force && st.snapshot && st.expiresAt > t0) return st.snapshot; // cache hit
     if (!force && st.nextAttemptAt > t0) return st.snapshot ?? { stale: true, providerId };
 
-    st.inFlight = (async () => {
+    const myPromise = (async () => {
       const provider = this.providers.find((p) => p.id === providerId);
-      let apiKey = null;
-      if (st.kind !== 'codex' && st.kind !== 'claude' && st.kind !== 'aliyun') {
-        apiKey = resolveRef(provider.apiKeyRef);
-        if (!apiKey) {
-          this.#recordFailure(st, 'missing API key (apiKeyRef unresolved)');
-          return null;
-        }
-      }
       let result;
       try {
-        if (st.kind === 'aliyun') {
-          // 阿里云百炼余额（BSS QueryAccountBalance）：凭据在构造时已解析
-          result = await probeAliyunBalance({
-            ...this.embeddings,
-            fetch: this.fetchFn,
-            timeoutMs: this.cfg.timeoutSec * 1000,
-          });
-        } else if (st.kind === 'deepseek') {
-          result = await probeDeepseekBalance({
-            baseUrl: provider.baseUrl,
-            apiKey,
-            fetch: this.fetchFn,
-            timeoutMs: this.cfg.timeoutSec * 1000,
-          });
-        } else if (st.kind === 'codex') {
-          const codex = this.registry?.get?.(provider.id);
-          const tm = codex?.runtime ?? codex; // registry entry or its runtime
-          const tokenManager = tm?.tokenManager ?? (typeof tm?.getAccessToken === 'function' ? tm : null);
-          if (!tokenManager) {
-            this.#recordFailure(st, 'codex credentials not loaded (registry miss)');
-            return null;
-          }
-          result = await probeCodexUsage({
-            getAccessToken: () => tokenManager.getAccessToken(),
-            accountId: tokenManager.credentials?.accountId ?? null,
-            baseUrl: provider.baseUrl,
-            fetch: this.fetchFn,
-            timeoutMs: this.cfg.timeoutSec * 1000,
-          });
-          if (result.ok && result.plan) result.level = result.plan;
-        } else if (st.kind === 'claude') {
-          // Claude 订阅：每次现读凭据文件取 token（CLI 轮换后立即生效；挂载只读）；
-          // probeClaudeUsage 内部预检 expiresAt 已过 → 不发请求（止血 401 风暴）
-          result = await probeClaudeUsage({
-            credentialFile: provider.credentialFile,
-            fetch: this.fetchFn,
-            timeoutMs: this.cfg.timeoutSec * 1000,
-            now: this.now,
-            ...(this.fs ? { fs: this.fs } : {}),
-          });
+        const mod = await loadQuotaDriver(st.driver);
+        st.quotaBase ??= mod.resolveQuotaBase(provider);
+        if (!mod.isConfigured(provider, { registry: this.registry, resolveRef })) {
+          result = { ok: false, error: 'provider quota not configured' };
         } else {
-          result = await probeGlmQuota({
-            baseUrl: provider.baseUrl,
-            apiKey,
-            fetch: this.fetchFn,
-            timeoutMs: this.cfg.timeoutSec * 1000,
+          result = await mod.probe({
+            provider, registry: this.registry, resolveRef, fetch: this.fetchFn, fs: this.fs,
+            timeoutMs: this.cfg.timeoutSec * 1000, now: this.now,
           });
         }
       } catch (e) {
-        this.#recordFailure(st, e?.message ?? String(e));
-        return null;
+        result = { ok: false, error: e?.message ?? String(e) };
       }
+      const gen = credentialGeneration(this.#runtime(providerId));
+      if (st.lastCredentialGeneration !== startGen || (gen !== null && gen !== startGen)) return null;
       if (!result.ok) {
-        this.#recordFailure(st, result.error ?? 'probe failed');
+        this.#recordFailure(st, result.error ?? 'probe failed', result);
         return null;
       }
       this.#recordSuccess(st, result);
       return result;
-    })();
-
-    try {
-      return await st.inFlight;
-    } finally {
-      st.inFlight = null;
-    }
+    })().finally(() => {
+      if (st.inFlight === myPromise) {
+        st.inFlight = null;
+        st.inFlightGen = null;
+      }
+    });
+    st.inFlight = myPromise;
+    st.inFlightGen = startGen;
+    return myPromise;
   }
 
   #recordSuccess(st, result) {
@@ -225,7 +213,7 @@ export class QuotaProbe {
     const fiveHour = result.tiers?.fiveHour;
     // GLM 在窗口清空后不再上报 nextResetTime；codex/claude 同样可能在激活窗口内
     // 上报无 reset_at 的窗口 —— 保留最近观测，激活器在重置时刻后仍可激活。
-    if ((st.kind === 'glm' || st.kind === 'codex' || st.kind === 'claude') && Number.isFinite(fiveHour?.resetMs) &&
+    if (Number.isFinite(fiveHour?.resetMs) &&
         fiveHour.resetMs > (st.lastFiveHourReset?.resetMs ?? -Infinity)) {
       st.lastFiveHourReset = { resetMs: fiveHour.resetMs, resetsAt: fiveHour.resetsAt };
     }
@@ -238,7 +226,7 @@ export class QuotaProbe {
       tiers: result.tiers ?? null,
       balance: result.balance ?? null,
       isAvailable: typeof result.isAvailable === 'boolean' ? result.isAvailable : null,
-      fetchedAt: new Date(t).toISOString(),
+      fetchedAt: safeIso(t),
       fetchedAtMs: t,
     };
     st.fetchedAt = t;
@@ -247,21 +235,55 @@ export class QuotaProbe {
     st.failures = 0;
     st.lastError = null;
     st.lastErrorAt = null;
+    st.rateLimitedUntil = null;
+    if (this.windowEvents?.observeWindowReset && result.tiers) {
+      if (Number.isFinite(fiveHour?.resetMs)) {
+        const windowKey = typeof fiveHour.windowSeconds === 'number' && fiveHour.windowSeconds >= 86400 * 20 ? '30d' : '5h';
+        this.windowEvents.observeWindowReset({ providerId: st.providerId, windowKey, resetAtMs: fiveHour.resetMs, tsMs: t });
+      }
+      const weekly = result.tiers.weekly;
+      if (Number.isFinite(weekly?.resetMs)) {
+        this.windowEvents.observeWindowReset({ providerId: st.providerId, windowKey: 'weekly', resetAtMs: weekly.resetMs, tsMs: t });
+      }
+    }
   }
 
-  #recordFailure(st, message) {
+  #recordFailure(st, message, meta = {}) {
     const t = this.now();
+    const isRateLimit = meta.status === 429;
+    const isAuth = meta.status === 401 || meta.status === 403 || meta.authFailed === true;
     st.failures += 1;
     st.lastError = message;
-    st.lastErrorAt = new Date(t).toISOString();
+    st.lastErrorAt = safeIso(t);
     // Exponential backoff: start * 2^(failures-1), capped.
-    const backoffMs = Math.min(
+    const expBackoffMs = Math.min(
       this.cfg.backoffStartSec * 2 ** (st.failures - 1),
       this.cfg.backoffMaxSec,
     ) * 1000;
-    st.nextAttemptAt = t + backoffMs;
+    if (isRateLimit) {
+      const rawRetryMs = Number.isFinite(meta.retryAfterMs) && meta.retryAfterMs > 0 ? meta.retryAfterMs : 0;
+      const retryMs = Math.min(rawRetryMs, MAX_RETRY_AFTER_MS);
+      const baseMs = Math.max(expBackoffMs, retryMs);
+      const jitterMs = Math.round(this.jitter() * Math.min(30_000, Math.max(1000, Math.floor(baseMs * 0.1))));
+      st.nextAttemptAt = Math.min(MAX_DATE_MS, t + baseMs + jitterMs);
+      st.rateLimitedUntil = st.nextAttemptAt;
+    } else {
+      st.nextAttemptAt = t + (isAuth ? this.cfg.authBackoffSec * 1000 : expBackoffMs);
+      st.rateLimitedUntil = null;
+    }
     if (st.snapshot) st.snapshot.stale = true; // keep last good data visible
-    this.events?.record('probe_error', { providerId: st.providerId, error: message, failures: st.failures });
+    if (isAuth) {
+      const gen = st.lastCredentialGeneration ?? 'none';
+      if (st.lastAuthErrorGen === gen) return;
+      st.lastAuthErrorGen = gen;
+    }
+    this.events?.record('probe_error', {
+      providerId: st.providerId,
+      error: message,
+      failures: st.failures,
+      ...(meta.status !== undefined ? { status: meta.status } : {}),
+      ...(isRateLimit ? { rateLimitedUntil: safeIso(st.rateLimitedUntil) } : {}),
+    });
   }
 
   /**
@@ -288,8 +310,9 @@ export class QuotaProbe {
           : { ok: false, stale: false, tiers: null, balance: null }),
         lastError: st.lastError,
         lastErrorAt: st.lastErrorAt,
-        nextAttemptAt: st.nextAttemptAt > 0 ? new Date(st.nextAttemptAt).toISOString() : null,
+        nextAttemptAt: st.nextAttemptAt > 0 ? safeIso(st.nextAttemptAt) : null,
         backingOff: st.failures > 0 && st.nextAttemptAt > t,
+        ...(st.rateLimitedUntil && st.rateLimitedUntil > t ? { rateLimitedUntil: safeIso(st.rateLimitedUntil) } : {}),
       };
     }
     return out;
@@ -363,7 +386,7 @@ export class QuotaProbe {
       return { resetMs: weekly.resetMs, resetsAt: weekly.resetsAt, usedPercent: weekly.usedPercent, tier: 'weekly' };
     }
     const five = tiers.fiveHour;
-    if (st.kind === 'codex' && typeof five?.windowSeconds === 'number' && five.windowSeconds >= 86400 &&
+    if (st.driver === 'codex' && typeof five?.windowSeconds === 'number' && five.windowSeconds >= 86400 &&
         typeof five.usedPercent === 'number' && five.usedPercent >= 100 &&
         typeof five.resetMs === 'number' && five.resetMs > now) {
       return { resetMs: five.resetMs, resetsAt: five.resetsAt, usedPercent: five.usedPercent, tier: 'primary' };
@@ -374,7 +397,7 @@ export class QuotaProbe {
   /** GLM/codex/claude 记账延迟空窗：tier 无 resetMs 时用最佳锚点补展示（标记 estimatedReset）。 */
   #displayTiers(st, t) {
     const tiers = st.snapshot?.tiers;
-    if ((st.kind !== 'glm' && st.kind !== 'codex' && st.kind !== 'claude') || !tiers?.fiveHour) return tiers;
+    if (!tiers?.fiveHour) return tiers;
     if (Number.isFinite(tiers.fiveHour.resetMs)) return tiers;
     const best = this.bestFiveHourReset(st.providerId);
     if (!best || best.resetMs <= t) return tiers;

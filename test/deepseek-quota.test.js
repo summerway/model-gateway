@@ -3,17 +3,10 @@ import assert from 'node:assert/strict';
 import {
   parseDeepseekBalanceBody,
   probeDeepseekBalance,
-  isDeepseekProvider,
   deepseekBalanceBase,
 } from '../src/ops/deepseek-quota.js';
 import { QuotaProbe } from '../src/ops/jobs/quota-probe.js';
 import { EventLog } from '../src/events.js';
-
-test('isDeepseekProvider: only openai-compat providers on api.deepseek.com', () => {
-  assert.equal(isDeepseekProvider({ type: 'openai', baseUrl: 'https://api.deepseek.com/v1/chat/completions' }), true);
-  assert.equal(isDeepseekProvider({ type: 'openai', baseUrl: 'https://api.example.com/v1' }), false);
-  assert.equal(isDeepseekProvider({ type: 'glm', baseUrl: 'https://api.deepseek.com/v1' }), false);
-});
 
 test('deepseekBalanceBase derives origin from baseUrl', () => {
   assert.equal(deepseekBalanceBase('https://api.deepseek.com/v1/chat/completions'), 'https://api.deepseek.com');
@@ -89,7 +82,7 @@ test('probeDeepseekBalance: 401 → auth error, never throws', async () => {
 
 const DS_PROVIDER = {
   id: 'deepseek',
-  type: 'openai',
+  driver: 'deepseek',
   displayName: 'DeepSeek',
   baseUrl: 'https://api.deepseek.com/v1/chat/completions',
   apiKeyRef: 'env:TEST_DS_KEY',
@@ -100,7 +93,7 @@ test('QuotaProbe probes deepseek providers and snapshots balance', async () => {
   process.env.TEST_DS_KEY = 'sk-ds';
   const events = new EventLog({ limit: 20 });
   const probe = new QuotaProbe({
-    providers: [DS_PROVIDER, { id: 'other', type: 'openai', baseUrl: 'https://api.example.com/v1', apiKeyRef: 'env:TEST_DS_KEY', models: ['x'] }],
+    providers: [DS_PROVIDER, { id: 'other', driver: 'openai', baseUrl: 'https://api.example.com/v1', apiKeyRef: 'env:TEST_DS_KEY', models: ['x'] }],
     events,
     fetch: async () => new Response(JSON.stringify({
       is_available: true,

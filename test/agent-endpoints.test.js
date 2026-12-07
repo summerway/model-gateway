@@ -61,8 +61,8 @@ test('AgentEndpoints：读取失败保留上次结果并标 stale；首读失败
 });
 
 test('validateConfig：agentEndpoints 进白名单', () => {
-  const base = { gateway: { keys: ['k'] }, providers: [{ id: 'p', type: 'openai', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:K', models: ['m'] }], jobs: { activate: { enabled: false } } };
-  assert.deepEqual(validateConfig(base).agentEndpoints, { file: null, intervalSec: 600 });
+  const base = { gateway: { keys: ['k'] }, providers: [{ id: 'p', driver: 'openai', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:K', models: ['m'] }], jobs: { activate: { enabled: false } } };
+  assert.deepEqual(validateConfig(base).agentEndpoints, { file: null, intervalSec: 60 });
   assert.equal(validateConfig({ ...base, agentEndpoints: { file: '/app/skills/distribution.json' } }).agentEndpoints.file, '/app/skills/distribution.json');
   assert.throws(() => validateConfig({ ...base, agentEndpoints: { intervalSec: 5 } }));
 });
@@ -83,7 +83,7 @@ test('GET /internal/keys：下发 agents、agentSource，并为每个 key 附 ag
   assert.equal(body.agents.length, 4);
   assert.equal(body.agentSource.stale, false);
   assert.equal(body.agentSource.version, 2);
-  assert.deepEqual(body.keys[0].agent, { app: 'pi-agent', agent: 'pi', label: 'Pi', iconKind: 'pi', platform: 'nas', devices: ['nas'] });
+  assert.deepEqual(body.keys[0].agent, { app: 'pi-agent', agent: 'pi', label: 'Pi', iconKind: 'pi', platform: 'nas', devices: ['nas'], frozen: false });
 });
 
 test('parseRegistry v2：名称/图标取 agents，设备 Tag 取 devices，按设备顺序排序', () => {
@@ -104,6 +104,46 @@ test('parseRegistry v2：约束违例整体失败（未知 agent / 未知设备 
   assert.throws(() => parseRegistry(bad({ agent: 'pi', devices: ['ghost'] })), /未知设备/);
   assert.throws(() => parseRegistry(bad({ agent: 'pi', devices: ['nas', 'macbook'] })), /platform/);
   assert.throws(() => parseRegistry(JSON.stringify({ ...DIST_V2, version: 3 })), /version/);
+});
+
+// MG84：frozen 透传（frozen 端点如 claude-code 供 MG87 活跃视图区分）；缺省/非布尔归一为 false
+test('frozen：parseRegistry 透传 ep.frozen === true，缺省/非布尔归一 false；默认轮询 60s', async (t) => {
+  assert.equal(new AgentEndpoints().intervalMs, 60_000, '默认重读间隔 60s（1–5 分钟新鲜度预算）');
+  const dist = {
+    ...DIST_V2,
+    endpoints: {
+      'pi-agent': { agent: 'pi', devices: ['nas'], frozen: true },
+      'claude-code': { agent: 'claude-code', devices: ['mac-mini', 'macbook'] },
+      'mac-pi': { agent: 'pi', devices: ['macbook'], frozen: 'yes' },
+      spare: { agent: 'hermes', devices: [], frozen: 1 },
+    },
+  };
+  const reg = parseRegistry(JSON.stringify(dist));
+  const frozenOf = new Map(reg.agents.map((a) => [a.app, a.frozen]));
+  assert.equal(frozenOf.get('pi-agent'), true, 'ep.frozen: true 透传');
+  assert.equal(frozenOf.get('claude-code'), false, '缺省 ep.frozen → false');
+  assert.equal(frozenOf.get('mac-pi'), false, '非布尔（字符串）ep.frozen → false');
+  assert.equal(frozenOf.get('spare'), false, '非布尔（数字）ep.frozen → false');
+
+  // GET /internal/keys：agents[] 与 key.agent 同样带 frozen 字段
+  const dir = mkdtempSync(join(tmpdir(), 'agent-ep-frozen-'));
+  const file = join(dir, 'distribution.json');
+  writeFileSync(file, JSON.stringify(dist));
+  process.env.AGENT_EP_KEY = 'k-frozen-1234';
+  const handler = createRequestHandler({
+    config: { gateway: { keys: [{ key: 'env:AGENT_EP_KEY', app: 'pi-agent', device: 'nas' }] } }, catalog: { providers: [] },
+    events: new EventLog({ file: null }), agentEndpoints: new AgentEndpoints({ file }).load(),
+  });
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => { server.close(); rmSync(dir, { recursive: true, force: true }); delete process.env.AGENT_EP_KEY; });
+  const body = await (await fetch(`http://127.0.0.1:${server.address().port}/internal/keys`)).json();
+  const agentFrozen = new Map(body.agents.map((a) => [a.app, a.frozen]));
+  assert.equal(agentFrozen.get('pi-agent'), true);
+  assert.equal(agentFrozen.get('claude-code'), false);
+  assert.equal(agentFrozen.get('mac-pi'), false);
+  assert.equal(agentFrozen.get('spare'), false);
+  assert.equal(body.keys[0].agent.frozen, true);
 });
 
 test('AgentEndpoints：snapshot 不下发硬件 UUID；v1 文件 stale 且保留上次 v2 结果', (t) => {
@@ -147,7 +187,7 @@ test('keyDeviceMismatches：agent key 缺 device / 设备未注册 / 端点未�
 });
 
 test('validateConfig：keys[].device 校验，(app, device) 组合唯一', () => {
-  const base = (keys) => ({ gateway: { keys }, providers: [{ id: 'p', type: 'openai', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:K', models: ['m'] }], jobs: { activate: { enabled: false } } });
+  const base = (keys) => ({ gateway: { keys }, providers: [{ id: 'p', driver: 'openai', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:K', models: ['m'] }], jobs: { activate: { enabled: false } } });
   const cfg = validateConfig(base([{ key: 'a', app: 'claude-code', device: 'mac-mini' }, { key: 'b', app: 'claude-code', device: 'macbook' }]));
   assert.deepEqual(cfg.gateway.keys.map((k) => `${k.app}@${k.device}`), ['claude-code@mac-mini', 'claude-code@macbook']);
   assert.throws(() => validateConfig(base([{ key: 'a', app: 'claude-code', device: 'mac-mini' }, { key: 'b', app: 'claude-code', device: 'mac-mini' }])), /duplicate app/);

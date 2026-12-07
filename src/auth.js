@@ -4,26 +4,39 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as sleepDefault } from 'node:timers/promises';
 import { resolveRef } from './config.js';
 import { isInternalRequest, readBody, sendJson } from './http.js';
+import { getManifest } from './providers/index.js';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const SESSION_SECONDS = 2592000;
 const digest = (value) => createHash('sha256').update(value).digest();
 const equal = (expected, actual) => Boolean(expected && actual) && timingSafeEqual(digest(expected), digest(actual));
 const pagePaths = new Set(['/', '/console', '/dashboard', '/usage', '/keys', '/inbox']);
-const observedPaths = new Set(['/internal/usage/observed', '/internal/usage/codex']);
+const observedPaths = new Set(['/internal/usage/observed', '/internal/usage/codex', '/internal/usage/quota']);
 const HEARTBEAT_PATH = '/internal/devices/heartbeat';
 const safeNext = (value) => value?.startsWith('/') && !value.startsWith('//') && !/[\\\r\n]/.test(value) ? value : '/';
 // 反代后面的真实来源：只有当直连方本身在内网（即可信反代）时才采信它写入的 X-Real-IP
+// 来源是否内网：直连方必须是内网地址；反代链上任一转发头（X-Real-IP / CF-Connecting-IP / X-Forwarded-For
+// 的每一跳）出现公网地址即视为公网。Cloudflare 隧道等链路不带 X-Real-IP，只看它会把公网访问误判为内网
+// （2026-12-01 实测）。伪造这些头只会让自己更受限，不能借此放行。
+const privateIp = (ip) => isInternalRequest({ socket: { remoteAddress: ip }, headers: {} });
 const fromPrivateNetwork = (req) => {
   if (!isInternalRequest({ socket: req.socket, headers: {} })) return false;
-  const real = req.headers['x-real-ip'];
-  return typeof real !== 'string' || isInternalRequest({ socket: { remoteAddress: real.trim() }, headers: {} });
+  const hops = ['x-real-ip', 'cf-connecting-ip', 'x-forwarded-for']
+    .flatMap((h) => (typeof req.headers[h] === 'string' ? req.headers[h].split(',') : []))
+    .map((s) => s.trim()).filter(Boolean);
+  return hops.every(privateIp);
 };
 const escapeHtml = (value) => value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function activatorClaimAuth(config, providerId) {
+  const provider = (config.allProviders ?? config.providers ?? []).find(entry => entry.id === providerId && entry.enabled !== false);
+  return provider ? getManifest(provider.driver ?? provider.type)?.capabilities?.activation?.claimAuth ?? null : null;
+}
 
 export function createAuth(config, { events, now = Date.now, sleep = sleepDefault } = {}) {
   const mode = config.gateway?.adminKeyRef ? 'token' : 'legacy';
   const accessKey = () => resolveRef(config.dashboard?.accessKeyRef);
+  const publicFor = (req) => config.dashboard?.public === true || (config.dashboard?.public === 'private' && fromPrivateNetwork(req));
   const sign = (key, exp) => createHmac('sha256', key).update(String(exp)).digest('hex');
   const hasSession = (req) => {
     const key = accessKey();
@@ -55,34 +68,43 @@ p[role=alert]{min-height:1.2em;margin:10px 0 0;font-size:12px;color:#cc3131}
 
   return { mode,
     gateInternal(req, path) {
-      if (mode === 'legacy') return isInternalRequest(req) ? { ok: true } : { ok: false, status: 403, error: 'forbidden: internal only' };
+      if (mode === 'legacy') return isInternalRequest(req) ? { ok: true, authRole: 'admin' } : { ok: false, status: 403, error: 'forbidden: internal only' };
       const header = req.headers.authorization;
       const actual = typeof header === 'string' && header.startsWith('Bearer ') ? header.slice(7) : undefined;
-      if (equal(resolveRef(config.gateway.adminKeyRef), actual)) return { ok: true };
+      if (equal(resolveRef(config.gateway.adminKeyRef), actual)) return { ok: true, authRole: 'admin' };
       const receiver = config.observedUsage ?? config.codexUsage;
       const device = receiver?.devices?.find((entry) => equal(resolveRef(entry.keyRef), actual));
       const collector = device || equal(resolveRef(receiver?.apiKeyRef), actual);
-      if (collector && req.method === 'POST' && (observedPaths.has(path) || path === HEARTBEAT_PATH)) return { ok: true, ...(device ? { device: device.name } : {}) };
+      if (collector) {
+        const match = /^\/internal\/activator\/([a-zA-Z0-9._-]+)\/(claim|result)$/.exec(path);
+        if (req.method === 'POST' && (observedPaths.has(path) || path === HEARTBEAT_PATH
+          || (match && activatorClaimAuth(config, match[1]) === 'collector'))) {
+          return { ok: true, authRole: 'collector', ...(device ? { device: device.name } : {}) };
+        }
+        if (match) return { ok: false, status: 403, error: 'forbidden' };
+      }
       // 入网 key（MG27）：只能上报心跳，设备标「待注册」；不能推用量、不能读任何数据
       const enroll = !collector && equal(resolveRef(receiver?.enrollKeyRef), actual);
       if (enroll && req.method === 'POST' && path === HEARTBEAT_PATH) return { ok: true, enroll: true };
+      // Inbox 会改配置、面板按需采集会调度采集器动作：都只接受内网来源（MG61）
       const inboxPost = req.method === 'POST' && (path === '/internal/inbox' || path.startsWith('/internal/inbox/'));
+      const quotaRequestPost = req.method === 'POST' && path === '/internal/usage/quota/request';
       if (hasSession(req)) {
-        if (req.method === 'GET' || inboxPost) return { ok: true };
+        if (req.method === 'GET' || inboxPost || quotaRequestPost) return { ok: true };
         return { ok: false, status: 403, error: 'forbidden' };
       }
-      // 免登录看板：只读数据公开；Inbox 会改配置，只接受内网来源
+      // 免登录看板：只读数据公开（'private' 时仅内网来源）；上面两个 POST 动作只接受内网来源
       // 只作用于看板用的 /internal/*；Admin API 永远要 admin key
-      if (config.dashboard?.public && !actual && path.startsWith('/internal/')) {
+      if (publicFor(req) && !actual && path.startsWith('/internal/')) {
         // ?force= 会真打上游额度接口，同样只接受内网来源
         const forceProbe = path === '/internal/dashboard' && /[?&]force=/.test(req.url ?? '');
-        if ((req.method === 'GET' && !forceProbe) || ((inboxPost || forceProbe) && fromPrivateNetwork(req))) return { ok: true };
+        if ((req.method === 'GET' && !forceProbe) || ((inboxPost || forceProbe || quotaRequestPost) && fromPrivateNetwork(req))) return { ok: true };
       }
       return { ok: false, status: collector || enroll ? 403 : 401, error: collector || enroll ? 'forbidden' : 'unauthorized' };
     },
     gatePage(req, path) {
       if (!pagePaths.has(path)) return { ok: true };
-      if (config.dashboard?.public) return { ok: true };
+      if (publicFor(req)) return { ok: true };
       if (config.dashboard?.accessKeyRef) return hasSession(req) ? { ok: true } : { redirect: `/login?next=${encodeURIComponent(req.url ?? path)}` };
       if (mode === 'legacy') return { ok: true };
       return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ? { ok: true } : { ok: false, status: 403 };

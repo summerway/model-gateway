@@ -29,7 +29,8 @@ test('record/query: 聚合四项 token、成功率、未上报、成本', () => 
 
   const r = log.query({
     from: new Date(now - HOUR), to: new Date(now + 1000), unit: 'hour',
-    priceOf: (x) => (x.model === 'glm-5.3' && x.usage ? 0.123456 : null),
+    // priceOf 须对 usage 可加（真实 pricing.costOf 是线性的）：聚合按分组求和后计价
+    priceOf: (x) => (x.model === 'glm-5.3' && x.usage ? (x.usage.input + x.usage.output) * 0.001 : null),
   });
   assert.equal(r.totals.requests, 3);
   assert.equal(r.totals.ok, 2);
@@ -41,7 +42,8 @@ test('record/query: 聚合四项 token、成功率、未上报、成本', () => 
   assert.equal(r.totals.cacheWrite, 20);
   assert.equal(r.totals.tokens, 1185);
   // 成本只对有定价的两条 glm 记录累加
-  assert.ok(Math.abs(r.totals.cost - (0.123456 * 2)) < 1e-9);
+  assert.ok(Math.abs(r.totals.cost - (150 + 15) * 0.001) < 1e-9);
+  assert.equal(r.totals.costKnown, 2); // 按记录数计，不是按分组数
   assert.equal(r.logs.length, 3);
   assert.ok(r.logs[0].ts >= r.logs[1].ts); // 新的在前
   assert.equal(typeof r.logs[0].cost, 'number'); // 单条成本注入

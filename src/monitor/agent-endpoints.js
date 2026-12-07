@@ -34,7 +34,7 @@ function parseV2(doc) {
     return {
       app, agent: ep.agent, label: typeof a.label === 'string' && a.label ? a.label : ep.agent,
       iconKind: typeof a.icon === 'string' && a.icon ? a.icon : null,
-      platform, devices: [...ep.devices],
+      platform, devices: [...ep.devices], frozen: ep.frozen === true,
     };
   });
   // 设备顺序 = 文件顺序；端点按首个绑定设备的顺序排，未绑定设备的最后（同组保持文件顺序）
@@ -76,7 +76,7 @@ export function keyDeviceMismatches(keys, registry) {
 }
 
 export class AgentEndpoints {
-  constructor({ file = null, intervalMs = 600_000, now = Date.now, onLoad = null } = {}) {
+  constructor({ file = null, intervalMs = 60_000, now = Date.now, onLoad = null } = {}) {
     this.file = file;
     this.intervalMs = intervalMs;
     this.now = now;

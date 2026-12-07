@@ -1,16 +1,16 @@
 // internal-routes.js — ops 层内部端点：/internal/dashboard、quota、events、providers、
-// activator（含 claude 真 CLI 执行器 claim/result）、inbox。全部仅限内网访问。
+// activator（含委托执行器 claim/result）、inbox。
 
 import { NOT_HANDLED, isInternalRequest, readBody, sendJson } from '../http.js';
 import { buildDashboardData, dashboardError } from './dashboard-data.js';
 
 /**
  * @param {object} ctx — { deps, displayCatalog, events, quotaStore, registry, lastSuccess, breaker,
- *   pricing, activatorStore, modelGuardStore, forecastStore }
+ *   pricing, activatorStore, modelGuardStore, forecastStore, observedQuota, observedModels }
  */
 export function createOpsRoutes(ctx) {
   const { deps, displayCatalog, events, quotaStore, registry, lastSuccess, breaker, pricing,
-    activatorStore, modelGuardStore, forecastStore } = ctx;
+    activatorStore, modelGuardStore, forecastStore, observedQuota, observedModels } = ctx;
   return async function opsRoute(req, res, url, path) {
     if (path === '/internal/inbox' || path === '/internal/inbox/preview' || path === '/internal/inbox/apply' || path === '/internal/inbox/rollback' || path === '/internal/inbox/read') {
       if (!isInternalRequest(req)) return sendJson(res,403,{error:'forbidden: internal only'});
@@ -36,6 +36,22 @@ export function createOpsRoutes(ctx) {
         if (path.endsWith('/read')) { await inbox.serial(() => { const item = inbox.items.find(i => i.id === body.id); if (item) { item.read = true; inbox.save(); } }); return sendJson(res,200,{ok:true}); }
         return sendJson(res,200,await inbox.apply(body.token));
       } catch (err) { return sendJson(res,err.status ?? 400,{error:err.status ? err.message : '操作失败，请刷新后重试'}); }
+    }
+
+    // MG61 Gemini 卡「按需采集」：置位请求 → 随下一轮设备心跳 ack 下发给采集器（≤心跳周期）→
+    // 采集器绕过常规间隔立即跑官方 CLI 并推送（新快照 set 成功即兑现）。与 inbox 同防护：
+    // internal only + 同源 + CSRF（collector/enroll 凭据在 auth 层即拒，无会话进不来）。
+    if (path === '/internal/usage/quota/request') {
+      if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+      if (!isInternalRequest(req)) return sendJson(res, 403, { error: 'forbidden: internal only' });
+      if (!observedQuota?.request) return sendJson(res, 404, { error: '订阅额度接收未启用' });
+      const inbox = deps.inboxStore;
+      if (!inbox || inbox.loadError) return sendJson(res, 503, { error: '收件箱状态暂不可用，请检查持久化文件' });
+      let origin; try { origin = new URL(req.headers.origin); } catch {}
+      if (!origin || !['http:','https:'].includes(origin.protocol) || origin.host !== req.headers.host || req.headers['sec-fetch-site'] === 'cross-site' || req.headers['x-inbox-csrf'] !== inbox.csrf) return sendJson(res, 403, { error: '页面会话已失效，请刷新页面后重试' });
+      if (!req.headers['content-type']?.startsWith('application/json')) return sendJson(res, 415, { error: 'expected application/json' });
+      try { JSON.parse(await readBody(req, 4096)); } catch { return sendJson(res, 400, { error: '无效的请求体' }); }
+      return sendJson(res, 200, { ok: true, requestedAt: observedQuota.request('gemini', { now: Date.now() }) });
     }
 
     if (path === '/internal/dashboard') {
@@ -72,7 +88,9 @@ export function createOpsRoutes(ctx) {
           }
         }
       }
-      return sendJson(res, 200, { ...buildDashboardData({ catalog: displayCatalog(), events, quotaStore, registry, lastSuccess, breaker, eventsLimit: Number(url.searchParams.get('eventsLimit')), pricing, activator: activatorStore, modelGuard: modelGuardStore, forecast: forecastStore }), refreshErrors: refreshErrors.map(e => ({ ...e, error: dashboardError(e.error) })) });
+      // windowStats（MG80）：5h 窗口激活/重置统计由 deps.usageLog（monitor 层 UsageLog）注入 ——
+      // ops 不 import monitor，分层静态隔离保持；未接线（无 queryWindowStats）→ null
+      return sendJson(res, 200, { ...buildDashboardData({ catalog: displayCatalog(), events, quotaStore, registry, lastSuccess, breaker, eventsLimit: Number(url.searchParams.get('eventsLimit')), pricing, activator: activatorStore, modelGuard: modelGuardStore, forecast: forecastStore, observedQuota, observedModels, windowStats: deps.usageLog?.queryWindowStats ? deps.usageLog.queryWindowStats() : null }), refreshErrors: refreshErrors.map(e => ({ ...e, error: dashboardError(e.error) })) });
     }
     if (path === '/internal/quota') {
       if (!isInternalRequest(req)) return sendJson(res, 403, { error: 'forbidden: internal only' });
@@ -92,27 +110,34 @@ export function createOpsRoutes(ctx) {
       if (!isInternalRequest(req)) return sendJson(res, 403, { error: 'forbidden: internal only' });
       return sendJson(res, 200, activatorStore.snapshot());
     }
-    // 真 Claude Code CLI 执行器（compose sidecar claude-activator）领取/回报
-    // claude 5h 窗口激活回合。订阅 OAuth /v1/messages 客户端指纹门控：激活
-    // 请求必须由真客户端发出（2026-10-14 实测），网关只做状态机与记账。
-    if (path === '/internal/activator/claude/claim' && req.method === 'POST') {
+    const actMatch = /^\/internal\/activator\/([a-zA-Z0-9._-]+)\/(claim|result)$/.exec(path);
+    if (actMatch) {
       if (!isInternalRequest(req)) return sendJson(res, 403, { error: 'forbidden: internal only' });
-      if (typeof activatorStore.claim !== 'function') return sendJson(res, 501, { error: 'claude activation not wired' });
-      return sendJson(res, 200, activatorStore.claim());
-    }
-    if (path === '/internal/activator/claude/result' && req.method === 'POST') {
-      if (!isInternalRequest(req)) return sendJson(res, 403, { error: 'forbidden: internal only' });
-      if (typeof activatorStore.report !== 'function') return sendJson(res, 501, { error: 'claude activation not wired' });
+      if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+      const [, providerId, action] = actMatch;
+      const authCtx = { authRole: req.mgAuthRole ?? 'admin', device: req.mgDevice ?? null };
+      const isClaim = action === 'claim';
+      if (typeof activatorStore[isClaim ? 'claim' : 'report'] !== 'function') {
+        return sendJson(res, 501, { error: 'activator not wired' });
+      }
       let body;
       try {
-        body = JSON.parse(await readBody(req, 8 * 1024));
-      } catch {
+        const raw = await readBody(req, (isClaim ? 32 : 8) * 1024);
+        body = isClaim && raw.length === 0 ? {} : JSON.parse(raw);
+      } catch (err) {
+        if (err?.status === 413) return sendJson(res, 413, { error: 'payload too large' });
         return sendJson(res, 400, { error: 'invalid JSON body' });
       }
-      if (typeof body?.claimId !== 'string' || !body.claimId) {
+      if (isClaim && (!body || typeof body !== 'object' || Array.isArray(body))) {
+        return sendJson(res, 400, { error: 'invalid JSON body' });
+      }
+      if (!isClaim && (typeof body?.claimId !== 'string' || !body.claimId)) {
         return sendJson(res, 400, { error: 'claimId required' });
       }
-      return sendJson(res, 200, activatorStore.report(body.claimId, body));
+      const result = isClaim ? await activatorStore.claim(providerId, body, authCtx)
+        : await activatorStore.report(providerId, body.claimId, body, authCtx);
+      if (result && typeof result.status === 'number' && 'body' in result) return sendJson(res, result.status, result.body);
+      return sendJson(res, 200, result);
     }
     return NOT_HANDLED;
   };

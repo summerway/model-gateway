@@ -34,7 +34,7 @@ function call(base, path, { method = 'GET', key = 'gw-test-key', body } = {}) {
 
 const CODEX_PROVIDER = {
   id: 'codex',
-  type: 'codex',
+  driver: 'codex',
   models: ['gpt-5.5', 'gpt-image-1.5'],
 };
 
@@ -65,8 +65,7 @@ test('config: imageGeneration 合法声明被映射进归一化输出', () => {
   const cfg = validateConfig({
     gateway: { keys: ['k'] },
     jobs: { probe: { enabled: false }, activate: { enabled: false }, modelGuard: { enabled: false } },
-    providers: [{ id: 'codex', type: 'codex', models: ['gpt-image-1.5'] }],
-    imageGeneration: { provider: 'codex', model: 'gpt-image-1.5' },
+    providers: [{ id: 'codex', driver: 'codex', models: ['gpt-image-1.5'], endpoints: { images: { model: 'gpt-image-1.5' } } }],
   });
   assert.deepEqual(cfg.imageGeneration, { provider: 'codex', model: 'gpt-image-1.5' });
 });
@@ -75,55 +74,53 @@ test('config: 未声明 imageGeneration → null（路由返回 404）', () => {
   const cfg = validateConfig({
     gateway: { keys: ['k'] },
     jobs: { probe: { enabled: false }, activate: { enabled: false }, modelGuard: { enabled: false } },
-    providers: [{ id: 'codex', type: 'codex', models: ['gpt-image-1.5'] }],
+    providers: [{ id: 'codex', driver: 'codex', models: ['gpt-image-1.5'] }],
   });
   assert.equal(cfg.imageGeneration, null);
 });
 
-test('config: imageGeneration.provider 非 codex 类型被拒', () => {
+test('config: 非 codex driver 声明 images 被拒', () => {
   assert.throws(() => validateConfig({
     gateway: { keys: ['k'] },
-    providers: [{ id: 'glm', type: 'glm', baseUrl: 'https://x/v4/chat/completions', models: ['m'] }],
-    imageGeneration: { provider: 'glm', model: 'gpt-image-1.5' },
-  }), /must be type codex/);
+    providers: [{ id: 'glm', driver: 'glm', baseUrl: 'https://x/v4/chat/completions', models: ['m'], endpoints: { images: { model: 'gpt-image-1.5' } } }],
+  }), /endpoints\.images: requires codex driver/);
 });
 
 test('config: imageGeneration.provider 未声明被拒 / model 缺失被拒', () => {
+  const cfg = validateConfig({
+    gateway: { keys: ['k'] },
+    jobs: { probe: { enabled: false }, activate: { enabled: false }, modelGuard: { enabled: false } },
+    providers: [{ id: 'glm', driver: 'glm', baseUrl: 'https://x/v4/chat/completions', apiKeyRef: 'env:X', models: ['m'] }],
+  });
+  assert.equal(cfg.imageGeneration, null, '无 codex 声明方（provider 未声明）');
   assert.throws(() => validateConfig({
     gateway: { keys: ['k'] },
     jobs: { probe: { enabled: false }, activate: { enabled: false }, modelGuard: { enabled: false } },
-    providers: [{ id: 'codex', type: 'codex', models: ['gpt-image-1.5'] }],
-    imageGeneration: { provider: 'nope', model: 'gpt-image-1.5' },
-  }), /not declared by any provider/);
-  assert.throws(() => validateConfig({
-    gateway: { keys: ['k'] },
-    jobs: { probe: { enabled: false }, activate: { enabled: false }, modelGuard: { enabled: false } },
-    providers: [{ id: 'codex', type: 'codex', models: ['gpt-image-1.5'] }],
-    imageGeneration: { provider: 'codex' },
-  }), /model: required string/);
+    providers: [{ id: 'codex', driver: 'codex', models: ['gpt-image-1.5'], endpoints: { images: {} } }],
+  }), /endpoints\.images\.model: required/);
 });
 
 // ── 路由行为 ──────────────────────────────────────────────────────
 
-test('images: 未配置 imageGeneration → 404', async () => {
+test('images: 未配置 imageGeneration → 404', async (t) => {
   const events = new EventLog(10);
   const gw = await gateway(baseConfig(null), { providers: [CODEX_PROVIDER] }, events, fakeCodex());
+  t.after(() => gw.server.close());
   const res = await call(gw.url, '/v1/images/generations', { method: 'POST', body: { prompt: 'x' } });
   assert.equal(res.status, 404);
-  gw.server.close();
 });
 
-test('images: 缺鉴权 → 401；缺 prompt → 400', async () => {
+test('images: 缺鉴权 → 401；缺 prompt → 400', async (t) => {
   const events = new EventLog(10);
   const gw = await gateway(baseConfig({ provider: 'codex', model: 'gpt-image-1.5' }), { providers: [CODEX_PROVIDER] }, events, fakeCodex());
+  t.after(() => gw.server.close());
   const noauth = await call(gw.url, '/v1/images/generations', { method: 'POST', key: null, body: { prompt: 'x' } });
   assert.equal(noauth.status, 401);
   const noprompt = await call(gw.url, '/v1/images/generations', { method: 'POST', body: { model: 'gpt-image-1.5' } });
   assert.equal(noprompt.status, 400);
-  gw.server.close();
 });
 
-test('images: 成功透传；请求体 model 被 config pin（防源漂移）', async () => {
+test('images: 成功透传；请求体 model 被 config pin（防源漂移）', async (t) => {
   const events = new EventLog(10);
   const registry = fakeCodex({
     images: async () => ({
@@ -134,6 +131,7 @@ test('images: 成功透传；请求体 model 被 config pin（防源漂移）', 
     }),
   });
   const gw = await gateway(baseConfig({ provider: 'codex', model: 'gpt-image-1.5' }), { providers: [CODEX_PROVIDER] }, events, registry);
+  t.after(() => gw.server.close());
   const res = await call(gw.url, '/v1/images/generations', {
     method: 'POST',
     body: { prompt: 'a red fox', model: 'attacker-model', size: '1024x1024' },
@@ -146,20 +144,19 @@ test('images: 成功透传；请求体 model 被 config pin（防源漂移）', 
   assert.equal(registry.calls[0].prompt, 'a red fox');
   assert.equal(registry.calls[0].size, '1024x1024');
   assert.ok(events.list().some((e) => e.type === 'imagegen'));
-  gw.server.close();
 });
 
-test('images: codex runtime 不健康 → 503，不触上游', async () => {
+test('images: codex runtime 不健康 → 503，不触上游', async (t) => {
   const events = new EventLog(10);
   const registry = fakeCodex({ healthy: false });
   const gw = await gateway(baseConfig({ provider: 'codex', model: 'gpt-image-1.5' }), { providers: [CODEX_PROVIDER] }, events, registry);
+  t.after(() => gw.server.close());
   const res = await call(gw.url, '/v1/images/generations', { method: 'POST', body: { prompt: 'x' } });
   assert.equal(res.status, 503);
   assert.equal(registry.calls.length, 0);
-  gw.server.close();
 });
 
-test('images: 上游 429 → 网关 429 透传', async () => {
+test('images: 上游 429 → 网关 429 透传', async (t) => {
   const events = new EventLog(10);
   const registry = fakeCodex({
     images: async () => {
@@ -170,8 +167,8 @@ test('images: 上游 429 → 网关 429 透传', async () => {
     },
   });
   const gw = await gateway(baseConfig({ provider: 'codex', model: 'gpt-image-1.5' }), { providers: [CODEX_PROVIDER] }, events, registry);
+  t.after(() => gw.server.close());
   const res = await call(gw.url, '/v1/images/generations', { method: 'POST', body: { prompt: 'x' } });
   assert.equal(res.status, 429);
   assert.ok(events.list().some((e) => e.type === 'imagegen_error'));
-  gw.server.close();
 });

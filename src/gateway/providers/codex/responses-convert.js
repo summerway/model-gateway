@@ -99,6 +99,7 @@ export function chatToResponses(body, { thinkingLevelMap } = {}) {
   if (systemMessages.length > 0) {
     out.instructions = systemMessages.map((m) => (typeof m.content === 'string' ? m.content : '')).join('\n\n');
   }
+  if (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key) out.prompt_cache_key = body.prompt_cache_key;
   // 注：codex backend 不支持 max_output_tokens（400 Unsupported parameter），
   // max_tokens 仅在客户端侧截断由上游默认行为决定 —— 不向上游透传。
   if (body.temperature !== undefined) out.temperature = body.temperature;
@@ -106,7 +107,31 @@ export function chatToResponses(body, { thinkingLevelMap } = {}) {
   if (body.tool_choice !== undefined) out.tool_choice = body.tool_choice;
   const reasoning = convertReasoning(body.reasoning_effort, thinkingLevelMap);
   if (reasoning) out.reasoning = reasoning;
+  const format = convertResponseFormat(body.response_format);
+  const inputHasJson = rest.some((msg) => {
+    const parts = typeof msg.content === 'string' ? [msg.content] : (Array.isArray(msg.content) ? msg.content : []);
+    return parts.some((part) => /json/i.test(typeof part === 'string' ? part : (part.type === 'text' ? part.text ?? '' : '')));
+  });
+  if (format && (format.type !== 'json_object' || inputHasJson)) out.text = { format };
   return out;
+}
+
+/** chat response_format → responses text.format；不支持或畸形的格式继续忽略。 */
+function convertResponseFormat(format) {
+  if (!format || typeof format !== 'object' || Array.isArray(format)) return null;
+  if (format.type === 'json_object') return { type: 'json_object' };
+  if (format.type !== 'json_schema') return null;
+  const definition = format.json_schema;
+  if (!definition || typeof definition !== 'object' || Array.isArray(definition)) return null;
+  const { name, schema, strict, description } = definition;
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return null;
+  if (name != null && typeof name !== 'string') return null;
+  if (strict != null && typeof strict !== 'boolean') return null;
+  if (description != null && typeof description !== 'string') return null;
+  return {
+    type: 'json_schema', name: name ?? 'response', schema, strict: strict ?? false,
+    ...(description ? { description } : {}),
+  };
 }
 
 const DEFAULT_THINKING_MAP = {
@@ -209,7 +234,7 @@ function convertUsage(usage) {
  *  response.output_text.delta      → chunk delta content
  *  response.output_item.done(function_call) → chunk delta tool_calls
  *  response.completed              → 最终 chunk（finish_reason + usage）
- *  response.failed / error         → 结束 chunk（finish_reason stop）
+ *  response.failed(error) / error  → 错误 chunk + [DONE]
  */
 export function createSseConverter({ model, id } = {}) {
   const chatId = id ?? `chatcmpl-${Math.random().toString(36).slice(2)}`;
@@ -218,6 +243,7 @@ export function createSseConverter({ model, id } = {}) {
   let toolCallIndex = 0;
   const converter = {
     id: chatId,
+    get error() { return converter._state.error; },
     /** 喂入一段 SSE 文本；返回待发送的 chat chunk 字符串数组。 */
     feed(chunkText) {
       const out = [];
@@ -270,6 +296,12 @@ function parseSseEvent(raw) {
 
 function handleEvent(parsed, state) {
   const chunks = [];
+  if (state.error) return chunks;
+  const error = sseErrorDetails(parsed);
+  if (error) {
+    state.error = error;
+    return [`data: ${JSON.stringify({ error: { message: error.message, type: 'upstream_error' } })}\n\n`, 'data: [DONE]\n\n'];
+  }
   const type = parsed.event ?? parsed.data?.type;
   const makeChunk = (delta, finishReason = null) => {
     const chunk = state.baseChunk();
@@ -316,6 +348,19 @@ function handleEvent(parsed, state) {
   return chunks;
 }
 
+/** 转换层返回错误标记，由 provider 出口构造 CodexProviderError。 */
+function sseErrorDetails(parsed) {
+  const type = parsed.event ?? parsed.data?.type;
+  const error = type === 'error' ? parsed.data.error ?? parsed.data
+    : type === 'response.failed' ? parsed.data.response?.error ?? parsed.data.error : null;
+  if (!error) return null;
+  const status = error.type === 'invalid_request_error' ? 400 : 502;
+  return {
+    message: `codex upstream error: ${String(error.message ?? 'Unknown upstream error').slice(0, 300)}`,
+    kind: 'upstream', status, retryable: status !== 400,
+  };
+}
+
 /** responses SSE 事件（fixture/测试用便捷解析）。 */
 export function parseSseStream(text) {
   const events = [];
@@ -342,35 +387,42 @@ export async function aggregateSseToChat(upstream, model) {
   const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx;
-    while ((idx = buffer.indexOf('\n\n')) !== -1) {
-      const rawEvent = buffer.slice(0, idx);
-      buffer = buffer.slice(idx + 2);
-      const parsed = parseSseEvent(rawEvent);
-      if (!parsed) continue;
-      const type = parsed.event ?? parsed.data?.type;
-      if (type === 'response.output_text.delta') {
-        if (typeof parsed.data.delta === 'string') textParts.push(parsed.data.delta);
-      } else if (type === 'response.output_item.done' && parsed.data?.item?.type === 'function_call') {
-        const item = parsed.data.item;
-        toolCalls.push({
-          id: item.call_id ?? item.id,
-          type: 'function',
-          function: { name: item.name, arguments: item.arguments ?? '{}' },
-        });
-      } else if (type === 'response.completed') {
-        const resp = parsed.data.response ?? {};
-        usage = convertUsage(resp.usage);
-        finishReason = mapFinishReason(resp.status, resp.incomplete_details?.reason);
-        if (toolCalls.length > 0) finishReason = 'tool_calls';
-      } else if (type === 'response.failed' || type === 'error') {
-        finishReason = 'stop';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf('\n\n')) !== -1) {
+        const rawEvent = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        const parsed = parseSseEvent(rawEvent);
+        if (!parsed) continue;
+        const error = sseErrorDetails(parsed);
+        if (error) return { error };
+        const type = parsed.event ?? parsed.data?.type;
+        if (type === 'response.output_text.delta') {
+          if (typeof parsed.data.delta === 'string') textParts.push(parsed.data.delta);
+        } else if (type === 'response.output_item.done' && parsed.data?.item?.type === 'function_call') {
+          const item = parsed.data.item;
+          toolCalls.push({
+            id: item.call_id ?? item.id,
+            type: 'function',
+            function: { name: item.name, arguments: item.arguments ?? '{}' },
+          });
+        } else if (type === 'response.completed') {
+          const resp = parsed.data.response ?? {};
+          usage = convertUsage(resp.usage);
+          finishReason = mapFinishReason(resp.status, resp.incomplete_details?.reason);
+          if (toolCalls.length > 0) finishReason = 'tool_calls';
+        } else if (type === 'response.failed' || type === 'error') {
+          finishReason = 'stop';
+        }
       }
     }
+  } finally {
+    try { await reader.cancel(); } catch {}
+    reader.releaseLock();
   }
   const message = { role: 'assistant', content: textParts.length > 0 ? textParts.join('') : null };
   if (toolCalls.length > 0) message.tool_calls = toolCalls;

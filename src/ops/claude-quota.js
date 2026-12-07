@@ -19,6 +19,7 @@
 //  - credentials expiresAt 可能秒或毫秒：>1e12 视为毫秒（历史两种形态都出现过）。
 
 import { readFileSync } from 'node:fs';
+import { parseRetryAfterMs } from './codex-quota.js';
 
 export const CLAUDE_API_BASE = 'https://api.anthropic.com';
 export const CLAUDE_USAGE_PATH = '/api/oauth/usage';
@@ -177,6 +178,10 @@ export async function probeClaudeUsage({ credentialFile, fetch: fetchFn = global
       signal: controller.signal,
     });
     const status = resp.status;
+    if (status === 429) {
+      const retryAfterMs = parseRetryAfterMs(resp.headers?.get?.('retry-after'), now());
+      return { ok: false, tiers: {}, error: 'API error (HTTP 429)', status, ...(retryAfterMs != null ? { retryAfterMs } : {}) };
+    }
     if (status === 401 || status === 403) {
       return { ok: false, tiers: {}, error: `auth failed (HTTP ${status})`, status };
     }

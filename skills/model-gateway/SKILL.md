@@ -26,6 +26,16 @@ model-gateway api GET status                        # 或 node scripts/api.js GE
 
 先跑 `GET status`。返回 `403 admin_key_required` 说明网关在 legacy 模式（没配 `gateway.adminKeyRef`），Admin API 不可用：告诉用户在配置里加 `gateway.adminKeyRef: env:MODEL_GATEWAY_ADMIN_KEY` 并设置该变量、重启，然后停下。`status.writable` 为 false 或 `format` 为 `yaml` 时只能查不能改：写配置前先请用户运行 `npm run config:migrate` 并确认配置目录可写。
 
+## 任务前额度预检
+
+起 agent / 派长任务前，用**普通网关 key**（不是 admin key）查这个模型或渠道现在有没有额度——纯只读，不触发探测、不改链序：
+
+```bash
+curl -s -H "Authorization: Bearer $GATEWAY_KEY" "$MODEL_GATEWAY_URL/v1/availability?model=glm-5.3"
+```
+
+返回整体 `status`（available / exhausted / unknown）、最早恢复时间 `earliestResetAt` 和链上每渠道明细；`model` 与 `provider` 参数恰好给一个。字段、状态/reason 枚举与判定口径见 [docs/availability.md](../../docs/availability.md)。
+
 ## 改配置的固定流程
 
 每次改配置都走完这六步，顺序不变：

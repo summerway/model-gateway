@@ -5,10 +5,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createRequestHandler } from '../src/gateway/router.js';
+import { buildChain } from '../src/gateway/chain.js';
 import { buildDashboardData } from '../src/ops/dashboard-data.js';
 import { EventLog } from '../src/events.js';
 import { validateConfig } from '../src/config.js';
 import { QuotaProbe } from '../src/ops/jobs/quota-probe.js';
+import { ObservedQuotaStore } from '../src/monitor/observed-quota.js';
 import { parseYaml } from '../src/yaml.js';
 import { readFileSync } from 'node:fs';
 import { runInNewContext as runVm } from 'node:vm';
@@ -36,6 +38,7 @@ function fixtureCatalog() {
       {
         id: 'glm-primary',
         displayName: '智谱 1',
+        driver: 'glm',
         type: 'glm',
         baseUrl: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
         apiKeyRef: 'env:GLM_KEY',
@@ -46,6 +49,7 @@ function fixtureCatalog() {
       {
         id: 'glm-backup',
         displayName: '智谱 2',
+        driver: 'glm',
         type: 'glm',
         baseUrl: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
         apiKeyRef: 'env:GLM_BACKUP_KEY',
@@ -55,6 +59,7 @@ function fixtureCatalog() {
       {
         id: 'deepseek',
         displayName: 'DeepSeek',
+        driver: 'openai',
         type: 'openai',
         baseUrl: 'https://api.deepseek.com/v1/chat/completions',
         apiKeyRef: 'env:DS_KEY',
@@ -64,6 +69,7 @@ function fixtureCatalog() {
       {
         id: 'codex',
         displayName: 'OpenAI',
+        driver: 'codex',
         type: 'codex',
         models: ['gpt-6-sol'],
       },
@@ -302,7 +308,8 @@ test('validateConfig: displayName/badge passthrough + models object form → mod
         id: 'p1',
         displayName: '渠道一',
         badge: 'Coding Plan · Max',
-        type: 'openai',
+        driver: 'openai',
+        activation: { model: 'plain-model' },
         baseUrl: 'https://x.example/v1/chat/completions',
         apiKeyRef: 'env:K',
         models: [
@@ -312,7 +319,6 @@ test('validateConfig: displayName/badge passthrough + models object form → mod
         ],
       },
     ],
-    jobs: { activate: { model: 'plain-model' } },
   });
   const p = cfg.providers[0];
   assert.equal(p.displayName, '渠道一');
@@ -329,18 +335,16 @@ test('validateConfig: rejects malformed models object entries', () => {
   assert.throws(() => validateConfig({
     gateway: { keys: ['k'] },
     providers: [{
-      id: 'p1', type: 'openai', baseUrl: 'https://x.example/v1/chat/completions',
+      id: 'p1', driver: 'openai', baseUrl: 'https://x.example/v1/chat/completions',
       apiKeyRef: 'env:K', models: [{ modalities: ['text'] }], // missing id
     }],
-    jobs: { activate: { model: 'x' } },
   }), /models/);
   assert.throws(() => validateConfig({
     gateway: { keys: ['k'] },
     providers: [{
-      id: 'p1', type: 'openai', baseUrl: 'https://x.example/v1/chat/completions',
+      id: 'p1', driver: 'openai', baseUrl: 'https://x.example/v1/chat/completions',
       apiKeyRef: 'env:K', models: [{ id: 'm', modalities: 'text' }], // modalities not a list
     }],
-    jobs: { activate: { model: 'x' } },
   }), /modalities/);
 });
 
@@ -442,7 +446,7 @@ test('forced dashboard: actual QuotaProbe bypasses cache, force all probes eligi
 
 test('dashboard: claude 监控位卡片展开模型明细（无调用链）— 数据层', () => {
   const claude = {
-    id: 'claude', type: 'claude', monitor: true,
+    id: 'claude', driver: 'claude', type: 'claude', monitor: true,
     displayName: 'Claude', badge: 'Pro',
     models: ['claude-opus-5-5', 'claude-haiku-5-5'],
     modelDefs: {}, visionRouting: {}, fallbackModelMap: {},
@@ -468,6 +472,147 @@ test('dashboard: claude 监控位卡片展开模型明细（无调用链）— �
   assert.equal(glm1.models[0].chain.length, 2);
 });
 
+
+test('dashboard uses a matching quota catalog without an activator catalog and compares discovery timestamps', () => {
+  const routing = fixtureCatalog();
+  const catalog = { ...routing, providers: [...routing.providers, { id: 'gemini', driver: 'gemini', monitor: true, models: [] }] };
+  const now = 1_800_000_000_000;
+  const accountEpoch = 'epoch-b';
+  const observedQuota = new ObservedQuotaStore({ now: () => now });
+  observedQuota.set('gemini', { fetchedAt: new Date(now).toISOString(), weekly: { usedPercent: 10, resetsAt: null },
+    accountEpoch, modelsCatalog: { status: 'fresh', models: ['gemini-quota-low'], fetchedAtMs: now - 10, accountEpoch } });
+  const dashboardModels = (cliCatalog) => buildDashboardData({ catalog, events: new EventLog(100), quotaStore: fixtureQuota(),
+    registry: FIXTURE_REGISTRY, observedQuota, now: () => now, activator: { snapshot: () => ({ gemini: { active: false, reason: 'disabled',
+      ...(cliCatalog ? { cliCatalog } : {}) } }) } }).providers.find(provider => provider.id === 'gemini').availableModels;
+  const expected = { models: ['gemini-quota'], status: 'fresh', accountEpoch, updatedAt: now - 10 };
+  assert.deepEqual(dashboardModels(), expected);
+  assert.deepEqual(dashboardModels({ accountEpoch: 'epoch-a', status: 'empty', models: [], fetchedAtMs: now }), expected);
+  assert.deepEqual(dashboardModels({ accountEpoch, status: 'empty', models: [], fetchedAtMs: now - 20, updatedAt: now }), expected);
+  assert.deepEqual(dashboardModels({ accountEpoch, status: 'empty', models: [], fetchedAtMs: now, updatedAt: now }),
+    { models: [], status: 'empty', accountEpoch, updatedAt: now });
+});
+
+test('dashboard expires a quota-only discovery catalog without clearing recent models', () => {
+  const routing = fixtureCatalog();
+  const catalog = { ...routing, providers: [...routing.providers, { id: 'gemini', driver: 'gemini', monitor: true, models: [] }] };
+  const fetchedAtMs = 1_800_000_000_000;
+  const accountEpoch = 'epoch-a';
+  const observedQuota = new ObservedQuotaStore({ now: () => fetchedAtMs });
+  observedQuota.set('gemini', { fetchedAt: new Date(fetchedAtMs).toISOString(), weekly: { usedPercent: 10, resetsAt: null },
+    accountEpoch, modelsCatalog: { status: 'fresh', models: ['gemini-quota-low'], fetchedAtMs, accountEpoch } });
+  const recentModels = ['gemini-history'];
+  const ttlMs = 24 * 60 * 60 * 1000;
+  const buildCard = (nowMs) => buildDashboardData({ catalog, events: new EventLog(100), observedQuota,
+    observedModels: () => recentModels, now: () => nowMs }).providers.find(provider => provider.id === 'gemini');
+  assert.equal(buildCard(fetchedAtMs + ttlMs).availableModels.status, 'fresh');
+  const card = buildCard(fetchedAtMs + ttlMs + 1);
+  assert.deepEqual(card.availableModels, { status: 'unavailable', models: [], accountEpoch, updatedAt: null });
+  assert.deepEqual(card.models, []);
+  assert.deepEqual(card.recentModels, recentModels);
+});
+
+test('dashboard keeps Gemini catalog status, recent usage and routing separate', () => {
+  const routing = fixtureCatalog();
+  const catalog = { ...routing, providers: [...routing.providers, { id: 'gemini', driver: 'gemini', monitor: true, models: [] }] };
+  const args = { catalog, events: new EventLog(100), quotaStore: fixtureQuota(), registry: FIXTURE_REGISTRY };
+  const before = buildDashboardData({ ...args, catalog: routing });
+  const routedModel = routing.providers.find(provider => !provider.monitor && provider.models.length).models[0];
+  const expectedChain = buildChain(routing, routedModel).map(provider => provider.id);
+  const recentModels = ['gemini-history'];
+  const updatedAt = 1_000_000;
+  const cases = [
+    { status: 'fresh', epoch: 'epoch-b', cli: ['gemini-current-low', 'gemini-current-high'], expected: ['gemini-current'] },
+    { status: 'stale', epoch: 'epoch-b', cli: ['gemini-current-high'], expected: ['gemini-current'] },
+    { status: 'empty', epoch: 'epoch-b', cli: [], expected: [] },
+    { status: 'unavailable', epoch: 'epoch-b', cli: [], expected: [] },
+    { status: 'fresh', epoch: 'epoch-a', cli: ['gemini-old'], expected: [] },
+    { epoch: null, expected: [] },
+  ];
+  for (const { status, epoch, cli, expected } of cases) {
+    const cliCatalog = epoch ? { models: cli, status, accountEpoch: epoch, updatedAt } : null;
+    const after = buildDashboardData({ ...args, observedModels: () => recentModels, now: () => updatedAt,
+      activator: { snapshot: () => ({ gemini: { cliCatalog } }) },
+      observedQuota: { snapshot: () => ({ gemini: { ok: true, accountEpoch: 'epoch-b' } }) } });
+    const gemini = after.providers.find(provider => provider.id === 'gemini');
+    assert.deepEqual(gemini.availableModels, { models: expected, status: epoch === 'epoch-b' ? status : 'unavailable',
+      accountEpoch: 'epoch-b', updatedAt: cliCatalog?.updatedAt ?? null });
+    assert.deepEqual(gemini.recentModels, recentModels);
+    assert.deepEqual(gemini.models.map(model => model.id), expected);
+    assert.equal(gemini.plan, null);
+    assert.deepEqual(after.providers.filter(provider => !provider.monitor).map(provider => provider.models),
+      before.providers.filter(provider => !provider.monitor).map(provider => provider.models));
+    assert.deepEqual(buildChain(catalog, routedModel).map(provider => provider.id), expectedChain);
+  }
+});
+
+test('dashboard: gemini 监控位 — 模型取 observed 实际用过的、卡片只展示额度、拓扑直连带模型节点', () => {
+  // 数据层：与 claude 监控位同构的伪 provider（server.js 在 observedUsage 启用时注入），配置里无模型清单；
+  // 模型由 observedModels 回调（server 接 UsageLog.observedModels：Antigravity CLI 近 30 天，tokens 降序）提供，
+  // 输入能力仍取 models.dev（pricing.modalitiesFor）。采集器尚未推送 /usage 快照 → 无 quota
+  // （有快照时的 5h/周进度条见 test/antigravity-quota.test.js）
+  const gemini = {
+    id: 'gemini', driver: 'gemini', type: 'gemini', monitor: true,
+    displayName: 'Gemini', badge: 'Google AI Pro',
+    models: [], modelDefs: {}, visionRouting: {}, fallbackModelMap: {},
+  };
+  const asked = [];
+  const data = buildDashboardData({
+    catalog: { providers: [...fixtureCatalog().providers, gemini] },
+    events: new EventLog(100), quotaStore: fixtureQuota(), registry: FIXTURE_REGISTRY,
+    pricing: { modalitiesFor: (m) => (m === 'gemini-4-neon' ? ['text', 'image', 'pdf'] : null) },
+    observedModels: (id) => { asked.push(id); return id === 'gemini' ? ['gemini-4-neon', 'gemini-4-hydrogen'] : []; },
+  });
+  const gm = data.providers.find((p) => p.id === 'gemini');
+  assert.equal(gm.monitor, true);
+  assert.deepEqual(gm.models, [
+    { id: 'gemini-4-neon', modalities: ['text', 'image', 'pdf'], monitor: true },
+    { id: 'gemini-4-hydrogen', modalities: ['text'], monitor: true },
+  ]);
+  assert.deepEqual(asked, ['gemini'], '只为无配置清单的监控位取 observed 模型（claude 等有清单的不受影响）');
+  assert.equal(gm.plan, 'Pro'); // gemini badge 去厂商前缀，只留档位词（Google AI Ultra → Ultra 同理）
+  const ultra = buildDashboardData({ catalog: { providers: [{ ...gemini, badge: 'Google AI Ultra' }] }, events: new EventLog(100), quotaStore: fixtureQuota(), registry: FIXTURE_REGISTRY, pricing: { modalitiesFor: () => null } });
+  assert.equal(ultra.providers[0].plan, 'Ultra');
+  assert.equal(gm.probe.supported, false); // 非额度探测型：无刷新按钮
+  assert.ok(!gm.quota);
+
+  // 渲染层：无快照时只显示等待占位；不报今日用量 / 近 7 天 / 折算成本
+  const html = readFileSync(new URL('../src/dashboard/console.html', import.meta.url), 'utf8');
+  const block = html.split('<script>').slice(1).map(s => s.split('</script>')[0]).find(s => s.includes('quotaCard'));
+  const defs = block.slice(0, block.indexOf("document.addEventListener('change'"));
+  const dayClientScript = `[{ day: TODAY, client: 'antigravity-cli', tokens: 123456, cost: 1.25 }]`;
+  const { quotaCard } = runInNewContext(defs + '\nS = { features: {}, dayClient: ' + dayClientScript + ' };\n({ quotaCard })', { matchMedia: () => ({ matches: false }), document: { querySelector: () => null, querySelectorAll: () => [], getElementById: () => ({ innerHTML: '' }), addEventListener() {}, documentElement: { classList: { toggle() {} } } } });
+  const card = quotaCard({ ...gm, name: gm.displayName }); // console 装载时 displayName → name
+  assert.match(card, /订阅直连/); // 无快照：订阅位芯片，非「正常」
+  assert.match(card, /额度快照待采集器推送/);
+  assert.doesNotMatch(card, /今日 Tokens|近 7 天|折算成本|\$1\.25|class="balance num"/);
+  assert.doesNotMatch(card, /5 小时额度|本周额度/);
+  assert.match(card, /最近用量[\s\S]*今天/);
+  assert.doesNotMatch(card, /data-probe=/); // 无刷新按钮
+
+  // 拓扑层：Antigravity CLI 来源 → Gemini provider 直连边 → 各 observed 模型节点，采集器汇入网关
+  // （直接 contextify 本地 sandbox —— 与 demo.test.js 同法，取 tpCtx.MGTopology）
+  const tpCtx = {};
+  runVm(readFileSync(new URL('../src/dashboard/topology.js', import.meta.url), 'utf8'), tpCtx);
+  const graph = tpCtx.MGTopology.build({
+    providers: [gm],
+    topology: {
+      collectors: [{ id: 'mac-sync', label: 'Mac 同步' }],
+      directConnections: [{ app: 'antigravity-cli', device: 'mac-mini', providerId: 'gemini', collectorId: 'mac-sync' }],
+    },
+  });
+  const gmNode = graph.nodes.find(n => n.id === 'provider:gemini');
+  assert.ok(gmNode, 'provider:gemini node exists');
+  assert.equal(gmNode.label, 'Gemini');
+  const srcNode = graph.nodes.find(n => n.type === 'source' && n.app === 'antigravity-cli');
+  assert.ok(srcNode, 'antigravity-cli source node exists');
+  assert.equal(srcNode.icon, 'gemini');
+  assert.ok(graph.edges.some(e => e.a === srcNode.id && e.b === 'provider:gemini'), 'direct edge source→provider');
+  assert.ok(!graph.edges.some(e => e.a === 'gateway' && e.b === 'provider:gemini'), '订阅直连不经网关');
+  const modelNodes = graph.nodes.filter(n => n.type === 'model' && n.providerId === 'gemini');
+  assert.deepEqual([...modelNodes.map(n => n.label)], ['gemini-4-neon', 'gemini-4-hydrogen']); // VM 跨上下文数组，展开后比较
+  assert.ok(graph.routes.some(r => r.nodes[0] === srcNode.id && r.nodes.includes(modelNodes[0].id)), '直连调用路径落到模型节点');
+  assert.ok(graph.nodes.some(n => n.id === 'collector:mac-sync'), 'collector node exists');
+});
 
 test('dashboard: ⚡/🛡 装饰图标与真实配置联动 — 数据层 + 渲染层', () => {
   // ── 数据层：activation 字段随 activator snapshot；features 带 model-guard 配置态 ──
@@ -497,7 +642,7 @@ test('dashboard: ⚡/🛡 装饰图标与真实配置联动 — 数据层 + 渲�
 
 test('dashboard: 向量展示位 — 数据层：monitor 行 + desc 透传 + 自带健康口径', () => {
   const dashscope = {
-    id: 'dashscope', type: 'dashscope', monitor: true,
+    id: 'dashscope', driver: 'dashscope', type: 'dashscope', monitor: true,
     displayName: '阿里云百炼', badge: 'API按量收费',
     desc: '文本向量 · POST /v1/embeddings',
     healthy: false, statusReason: 'apiKeyRef/workspaceIdRef 解析为空（env 未配置）',
@@ -568,11 +713,11 @@ test('GET /internal/dashboard: config.embeddings 注入向量展示位（凭据�
 
 test('dashboard: 套餐标签 plan 归一化 — 档位优先、badge 取「·」末段、按量类透传', () => {
   const providers = [
-    { id: 'glm-primary', type: 'glm', badge: 'Coding Plan · Lite', models: [], modelDefs: {} },
-    { id: 'glm-backup', type: 'glm', badge: 'Coding Plan · Pro', models: [], modelDefs: {} },
-    { id: 'codex', type: 'codex', badge: 'ChatGPT 订阅', models: [], modelDefs: {} },
-    { id: 'deepseek', type: 'openai', badge: 'API 按量付费', models: [], modelDefs: {} },
-    { id: 'nobadge', type: 'openai', models: [], modelDefs: {} },
+    { id: 'glm-primary', driver: 'glm', badge: 'Coding Plan · Lite', models: [], modelDefs: {} },
+    { id: 'glm-backup', driver: 'glm', badge: 'Coding Plan · Pro', models: [], modelDefs: {} },
+    { id: 'codex', driver: 'codex', badge: 'ChatGPT 订阅', models: [], modelDefs: {} },
+    { id: 'deepseek', driver: 'openai', badge: 'API 按量付费', models: [], modelDefs: {} },
+    { id: 'nobadge', driver: 'openai', models: [], modelDefs: {} },
   ];
   const data = buildDashboardData({
     catalog: { providers },
@@ -595,6 +740,188 @@ test('dashboard: 套餐标签 plan 归一化 — 档位优先、badge 取「·�
     'deepseek': 'API 按量付费', // 无「·」原样透传
     'nobadge': null,
   });
+});
+
+// ── MG73：驱动元数据驱动的 provider 卡（resolveProviderPlan / quotaKind / icon / 按钮门控 / subBuckets）──
+
+function geminiSeat(overrides = {}) {
+  return { id: 'gemini', driver: 'gemini', type: 'gemini', monitor: true, displayName: 'Gemini', models: [], modelDefs: {}, visionRouting: {}, fallbackModelMap: {}, ...overrides };
+}
+
+function observedGeminiQuota(tiers, extra = {}) {
+  // ObservedQuotaStore.snapshot() 同构的最小 mock
+  return { gemini: { ok: true, stale: false, fetchedAt: '2026-12-05T08:00:00.000Z', level: null, tiers, ...extra } };
+}
+
+test('MG73 plan 仲裁：gemini 配置 plan → Ultra；动态 level 覆盖配置；两者皆无 → null（绝不回退 Pro）', () => {
+  const events = new EventLog(10);
+  const base = { events, quotaStore: { snapshot: () => ({}), probeIds: () => [] } };
+  // 1. 配置 providers[].plan: 'Ultra' → 卡面 Ultra
+  const fromConfig = buildDashboardData({ ...base, catalog: { providers: [geminiSeat({ plan: 'Ultra' })] } });
+  assert.equal(fromConfig.providers[0].plan, 'Ultra');
+  // 2. 动态 quota.level: 'Google AI Ultra' 覆盖配置 plan（去厂商前缀）
+  const fromDynamic = buildDashboardData({
+    ...base,
+    catalog: { providers: [geminiSeat({ plan: 'Pro', badge: 'Google AI Pro' })] },
+    observedQuota: { snapshot: () => observedGeminiQuota({ fiveHour: null, weekly: null }, { level: 'Google AI Ultra' }) },
+  });
+  assert.equal(fromDynamic.providers[0].plan, 'Ultra', '动态 level 优先且去厂商前缀');
+  // 3. 无 plan 无 level（badge 也没有）→ null：绝不满补 'Pro'
+  const bare = buildDashboardData({ ...base, catalog: { providers: [geminiSeat()] } });
+  assert.equal(bare.providers[0].plan, null);
+  const bareBadge = buildDashboardData({ ...base, catalog: { providers: [geminiSeat({ badge: 'Google AI Pro' })] } });
+  assert.equal(bareBadge.providers[0].plan, 'Pro', 'badge 末段仍可仲裁出档位');
+});
+
+test('MG73 驱动元数据：driver/icon/supportsOnDemandRefresh/quotaKind 全部来自 manifest（含未知驱动回退）', () => {
+  const events = new EventLog(10);
+  const data = buildDashboardData({
+    catalog: { providers: [
+      geminiSeat(),
+      { id: 'glm-x', driver: 'glm', type: 'glm', models: [], modelDefs: {} },
+      { id: 'ds-x', driver: 'deepseek', type: 'openai', models: [], modelDefs: {} },
+      { id: 'oa-x', driver: 'openai', type: 'openai', models: [], modelDefs: {} },
+      { id: 'mock-x', type: 'mock', models: [], modelDefs: {} }, // 未知驱动（单测 mock）
+    ] },
+    events,
+    quotaStore: { snapshot: () => ({}), probeIds: () => [] },
+  });
+  const byId = Object.fromEntries(data.providers.map((p) => [p.id, p]));
+  assert.equal(byId['gemini'].driver, 'gemini');
+  assert.equal(byId['gemini'].icon, 'gemini');
+  assert.equal(byId['gemini'].supportsOnDemandRefresh, true);
+  assert.equal(byId['gemini'].quotaKind, 'tiers');
+  assert.equal(byId['glm-x'].icon, 'glm');
+  assert.equal(byId['glm-x'].supportsOnDemandRefresh, false);
+  assert.equal(byId['glm-x'].quotaKind, 'tiers');
+  assert.equal(byId['ds-x'].quotaKind, 'balance');
+  assert.equal(byId['ds-x'].icon, 'deepseek');
+  assert.equal(byId['oa-x'].quotaKind, 'balance', 'quota kind none → balance 分区');
+  assert.equal(byId['oa-x'].icon, 'openai');
+  assert.equal(byId['mock-x'].quotaKind, 'balance', '未知驱动回退 balance');
+  assert.equal(byId['mock-x'].icon, 'mock');
+  assert.equal(byId['mock-x'].driver, 'mock');
+  assert.equal(byId['mock-x'].supportsOnDemandRefresh, false);
+});
+
+test('MG73 subBuckets：gemini 第三方组与 claude 分模型周额度统一成 subBuckets[]（窗口过 dashTier）', () => {
+  const events = new EventLog(10);
+  const base = { events, quotaStore: { snapshot: () => ({}), probeIds: () => [] } };
+  // gemini：旧快照只带 groups（无 subBuckets）→ 就地派生同构 subBuckets
+  const gemini = buildDashboardData({
+    ...base,
+    catalog: { providers: [geminiSeat()] },
+    observedQuota: { snapshot: () => observedGeminiQuota({
+      fiveHour: { usedPercent: 12, resetsAt: '2026-12-05T12:00:00.000Z' },
+      weekly: { usedPercent: 30, resetsAt: '2026-12-08T12:00:00.000Z' },
+      groups: [{ name: 'Claude and GPT models', fiveHour: { usedPercent: 50, resetsAt: null }, weekly: { usedPercent: 0, resetsAt: null } }],
+    }) },
+  });
+  const gq = gemini.providers[0].quota;
+  assert.deepEqual(gq.subBuckets, [{
+    id: 'claude-and-gpt-models',
+    label: 'Claude and GPT models',
+    fiveHour: { usedPercent: 50, resetsAt: null },
+    weekly: { usedPercent: 0, resetsAt: null },
+  }]);
+  assert.ok(gq.groups, '兼容：groups 字段保留（旧快照口径）');
+  // claude：探测快照带 weeklyModels（驱动 probe 已归一 subBuckets 时优先直用）
+  const claudeSub = [{ id: 'claude-opus-4-5', label: 'Claude Opus 4.5', fiveHour: null, weekly: { usedPercent: 42, resetsAt: '2026-12-07T00:00:00.000Z', resetMs: 1 } }];
+  const claude = buildDashboardData({
+    ...base,
+    catalog: { providers: [{ id: 'claude', driver: 'claude', type: 'claude', monitor: true, displayName: 'Claude', models: [], modelDefs: {} }] },
+    quotaStore: {
+      snapshot: () => ({ claude: { ok: true, stale: false, fetchedAt: '2026-12-05T08:00:00.000Z', tiers: {
+        fiveHour: { usedPercent: 10, resetsAt: '2026-12-05T12:00:00.000Z' },
+        weekly: { usedPercent: 42, resetsAt: '2026-12-07T00:00:00.000Z' },
+        subBuckets: claudeSub,
+      } } }),
+      probeIds: () => ['claude'],
+    },
+  });
+  assert.deepEqual(claude.providers[0].quota.subBuckets, [{
+    id: 'claude-opus-4-5',
+    label: 'Claude Opus 4.5',
+    fiveHour: null,
+    weekly: { usedPercent: 42, resetsAt: '2026-12-07T00:00:00.000Z' }, // resetMs 剔除（dashTier 口径）
+  }]);
+  // claude：旧快照只带 weeklyModels → 派生 subBuckets
+  const claudeLegacy = buildDashboardData({
+    ...base,
+    catalog: { providers: [{ id: 'claude', driver: 'claude', type: 'claude', monitor: true, displayName: 'Claude', models: [], modelDefs: {} }] },
+    quotaStore: {
+      snapshot: () => ({ claude: { ok: true, stale: false, fetchedAt: '2026-12-05T08:00:00.000Z', tiers: {
+        weekly: { usedPercent: 42, resetsAt: '2026-12-07T00:00:00.000Z' },
+        weeklyModels: [{ name: 'Claude Opus 4.5', usedPercent: 42, resetsAt: '2026-12-07T00:00:00.000Z', resetMs: 1 }],
+      } } }),
+      probeIds: () => ['claude'],
+    },
+  });
+  assert.deepEqual(claudeLegacy.providers[0].quota.subBuckets, [{
+    id: 'claude-opus-4-5',
+    label: 'Claude Opus 4.5',
+    fiveHour: null,
+    weekly: { usedPercent: 42, resetsAt: '2026-12-07T00:00:00.000Z' },
+  }]);
+  // 无次级桶 → subBuckets 不出现
+  const glmTier = buildDashboardData({
+    ...base,
+    catalog: { providers: [{ id: 'glm-x', driver: 'glm', type: 'glm', models: [], modelDefs: {} }] },
+    quotaStore: { snapshot: () => ({ 'glm-x': { ok: true, stale: false, fetchedAt: '2026-12-05T08:00:00.000Z', tiers: { fiveHour: { usedPercent: 10 }, weekly: { usedPercent: 20 } } } }), probeIds: () => [] },
+  });
+  assert.ok(!('subBuckets' in glmTier.providers[0].quota));
+});
+
+test('MG74B subBuckets 快照：仅次级桶非空也算可展示额度；显式空 subBuckets 不回退 legacy groups', () => {
+  const events = new EventLog(10);
+  const base = { events, quotaStore: { snapshot: () => ({}), probeIds: () => [] } };
+  // 1. 仅次级桶（fiveHour/weekly 双 null，subBuckets 非空）：quota 照常产出，subBuckets 保留
+  const subOnly = buildDashboardData({
+    ...base,
+    catalog: { providers: [geminiSeat()] },
+    observedQuota: { snapshot: () => observedGeminiQuota({
+      fiveHour: null,
+      weekly: null,
+      subBuckets: [{ id: 'claude-and-gpt-models', label: 'Claude and GPT models', fiveHour: { usedPercent: 50, resetsAt: null }, weekly: { usedPercent: 0, resetsAt: null } }],
+    }) },
+  });
+  const sq = subOnly.providers[0].quota;
+  assert.ok(sq, 'subBuckets-only snapshot still produces quota');
+  assert.equal(sq.fiveHour, null);
+  assert.equal(sq.weekly, null);
+  assert.deepEqual(sq.subBuckets, [{
+    id: 'claude-and-gpt-models',
+    label: 'Claude and GPT models',
+    fiveHour: { usedPercent: 50, resetsAt: null },
+    weekly: { usedPercent: 0, resetsAt: null },
+  }]);
+  // 2. 显式空 subBuckets: []（驱动已声明「无次级桶」）+ 同快照里遗留 groups：
+  //    Array.isArray 优先，不回退 groups 派生（前端也不至于重新拿旧组渲染）
+  const explicitEmpty = buildDashboardData({
+    ...base,
+    catalog: { providers: [geminiSeat()] },
+    observedQuota: { snapshot: () => observedGeminiQuota({
+      fiveHour: { usedPercent: 12, resetsAt: '2026-12-05T12:00:00.000Z' },
+      weekly: { usedPercent: 30, resetsAt: '2026-12-08T12:00:00.000Z' },
+      subBuckets: [],
+      groups: [{ name: 'Claude and GPT models', fiveHour: { usedPercent: 50, resetsAt: null }, weekly: { usedPercent: 0, resetsAt: null } }],
+    }) },
+  });
+  const eq = explicitEmpty.providers[0].quota;
+  assert.deepEqual(eq.subBuckets, [], '显式空 subBuckets 原样保留在 quota 上');
+  // groups 字段仍透传（兼容口径），但权威 subBuckets 已声明为空
+  assert.ok(Array.isArray(eq.groups) && eq.groups.length === 1, 'legacy groups 仍随快照透传');
+  // 3. 无 subBuckets 键 + 只有 groups（旧采集器形状）→ 照旧从 groups 派生
+  const legacy = buildDashboardData({
+    ...base,
+    catalog: { providers: [geminiSeat()] },
+    observedQuota: { snapshot: () => observedGeminiQuota({
+      fiveHour: { usedPercent: 12, resetsAt: '2026-12-05T12:00:00.000Z' },
+      weekly: { usedPercent: 30, resetsAt: '2026-12-08T12:00:00.000Z' },
+      groups: [{ name: 'Claude and GPT models', fiveHour: { usedPercent: 50, resetsAt: null }, weekly: { usedPercent: 0, resetsAt: null } }],
+    }) },
+  });
+  assert.equal(legacy.providers[0].quota.subBuckets.length, 1, '无 subBuckets 键时 groups 派生不回归');
 });
 
 test('quota card: 熔断/恢复试探/认证异常态不清空额度主体（进度条与重置时间保留）', () => {
@@ -626,6 +953,37 @@ test('quota card: 熔断/恢复试探/认证异常态不清空额度主体（进
   // 无熔断时的原行为不回归：满格 → 待重置芯片；负余额 → 欠费芯片
   assert.match(quotaCard({ ...base, circuit: { phase: 'closed' } }), /待重置/);
   assert.match(quotaCard({ ...base, id: 'deepseek', type: 'deepseek', circuit: { phase: 'closed' }, quota: { balance: { currency: 'CNY', total: '-0.53' } } }), /欠费/);
+});
+
+test('MG74B quota card：仅 subBuckets 的快照照常渲染；主窗口与次级桶独立；显式空 subBuckets 不回退 groups', () => {
+  const html = readFileSync(new URL('../src/dashboard/console.html', import.meta.url), 'utf8');
+  const block = html.split('<script>').slice(1).map(s => s.split('</script>')[0]).find(s => s.includes('quotaCard'));
+  const defs = block.slice(0, block.indexOf("document.addEventListener('change'"));
+  const dayClientScript = `[{ day: TODAY, client: 'antigravity-cli', tokens: 123456, cost: 1.25 }]`;
+  const { quotaCard } = runInNewContext(defs + '\nS = { features: {}, dayClient: ' + dayClientScript + ' };\n({ quotaCard })', { matchMedia: () => ({ matches: false }), document: { querySelector: () => null, querySelectorAll: () => [], getElementById: () => ({ innerHTML: '' }), addEventListener() {}, documentElement: { classList: { toggle() {} } } } });
+  const soon = new Date(Date.now() + 5 * 3600e3).toISOString();
+  const base = { id: 'gemini', name: 'Gemini', type: 'gemini', driver: 'gemini', supportsOnDemandRefresh: true, probe: { supported: false } };
+  const subs = [{ label: 'Claude and GPT models', fiveHour: { usedPercent: 50, resetsAt: null }, weekly: { usedPercent: 0, resetsAt: null } }];
+  const fetchedAt = new Date().toISOString();
+  // 1. 仅次级桶（主窗口双 null）：主体渲染次级桶行，不再显示「待采集器推送」占位
+  const subOnly = quotaCard({ ...base, quota: { fiveHour: null, weekly: null, subBuckets: subs, fetchedAt } });
+  assert.match(subOnly, /Claude and GPT models[\s\S]*50%/, '次级桶行照常渲染');
+  assert.doesNotMatch(subOnly, /额度快照待采集器推送/, '有可展示额度时不出等待占位');
+  assert.doesNotMatch(subOnly, /订阅直连/, '有可展示额度时不退「无快照」芯片');
+  assert.doesNotMatch(subOnly, /最近用量/, '脚部报快照时间，不报最近用量日期');
+  assert.match(subOnly, /更新/, '脚部显示快照更新时间');
+  // 2. 主窗口与次级桶独立渲染（互不掩盖）
+  const mixed = quotaCard({ ...base, quota: { fiveHour: { usedPercent: 12, resetsAt: soon }, weekly: { usedPercent: 30, resetsAt: soon }, subBuckets: subs, fetchedAt } });
+  assert.match(mixed, /5 小时额度/);
+  assert.match(mixed, /本周额度/);
+  assert.match(mixed, /Claude and GPT models/);
+  // 3. 显式空 subBuckets: []（后端保留权威空口径）+ 同快照 legacy groups：前端不回退 groups
+  const explicitEmpty = quotaCard({ ...base, quota: { fiveHour: { usedPercent: 12, resetsAt: soon }, weekly: { usedPercent: 30, resetsAt: soon }, subBuckets: [], groups: [{ name: 'Claude and GPT models', fiveHour: { usedPercent: 50, resetsAt: null }, weekly: { usedPercent: 0, resetsAt: null } }], fetchedAt } });
+  assert.match(explicitEmpty, /5 小时额度/);
+  assert.doesNotMatch(explicitEmpty, /Claude and GPT models/, '显式空 subBuckets 不得回退渲染 legacy groups');
+  // 4. 无 subBuckets 键 + 只有 groups（旧快照）→ 前端就地转换照旧
+  const legacy = quotaCard({ ...base, quota: { fiveHour: { usedPercent: 12, resetsAt: soon }, weekly: { usedPercent: 30, resetsAt: soon }, groups: [{ name: 'Claude and GPT models', fiveHour: { usedPercent: 50, resetsAt: null }, weekly: { usedPercent: 0, resetsAt: null } }], fetchedAt } });
+  assert.match(legacy, /Claude and GPT models/, '旧快照 groups 就地转换不回归');
 });
 
 test('quota card: quota 完全缺失与正余额熔断形态（评审 #2/#3 补测）', () => {
@@ -694,7 +1052,19 @@ function loadConsoleView(extraLocation = {}, extraSandbox = {}, extraSetup = '')
     fetchJson: () => new Promise(() => {}), // 真实声明在切片截断点之后，这里给悬挂实现
     ...extraSandbox,
   };
-  return runInNewContext(defs + '\nS = { providers: [], logs: [] };\n' + extraSetup + '\n({ viewRequests, viewChannels, viewSuggestions, loadLG, lgRow, uFiltersHtml, LG, U, state, MODEL_TYPES })', sandbox);
+  return runInNewContext(defs + '\nS = { providers: [], logs: [] };\n' + extraSetup + '\n({ viewRequests, viewChannels, viewSuggestions, loadLG, lgRow, uFiltersHtml, LG, U, state, MODEL_TYPES, location, HANDLERS: typeof HANDLERS === \'undefined\' ? null : HANDLERS })', sandbox);
+}
+
+/* console.html 的事件绑定段带 DOM 副作用（loadConsoleView 在 change 监听前截断）。这里按原文截取 change / click /
+ * hashchange 三个监听器的源码，注册到沙箱的假 document / addEventListener 上，让测试直接调用真实 handler ——
+ * 手写「模拟 handler 效果」测不到 handler 与渲染路径的交互（419de39 的回归正出在这里）。 */
+function consoleHandlerSetup() {
+  const html = readFileSync(new URL('../src/dashboard/console.html', import.meta.url), 'utf8');
+  const between = (from, to) => { const a = html.indexOf(from), b = html.indexOf(to, a); assert.ok(a >= 0 && b > a, `handler block ${from} not found`); return html.slice(a, b); };
+  const change = between("document.addEventListener('change'", "document.addEventListener('click'");
+  const click = between("document.addEventListener('click'", "$('#bell').addEventListener");
+  const hash = between("addEventListener('hashchange'", "addEventListener('resize'");
+  return `const HANDLERS = {}; const __doc = document; document = { addEventListener: (type, fn) => { HANDLERS[type] = fn; } }; var addEventListener = (type, fn) => { HANDLERS[type] = fn; };\n${change}\n${click}\n${hash}\ndocument = __doc;\nrender = () => { if (currentView() === 'usage-channels') viewChannels(); }; // 沙箱无 DOM：render 只重放渠道视图`;
 }
 
 test('suggestions view: pending item renders without helper scope errors (dep must be module-level)', () => {
@@ -818,6 +1188,52 @@ test('channels view: 概览「查看用量」跳转干净定位 —— 口径/�
   assert.equal(page.U.loading, true, 'refetch in flight');
 });
 
+test('channels view: 概览「查看用量」定位后手动筛选保留 —— 锚点每次真实导航只采纳一次（2026-11-27 线上反馈：选完模型时间被拉回今天）', async () => {
+  // 触发形态：#usage-channels/<prov> 锚点采纳后，用户把时间档改到近7天、再选模型。419de39 让 data-uf 改动清
+  // U.lastFocus，而 URL 锚点还在 → loadU 尾部 render → viewChannels 把锚点再采纳一次：时间被拉回 today、
+  // 模型/渠道被清空（用户看到「时间永远是今天」，模型其实也选不上）。用真实 handler 走完整链路钉住。
+  const loaded = { totals: { tokens: 0, requests: 0 }, buckets: [], agents: [], filters: { providers: [{ id: 'glm-primary', name: '智谱 1' }, { id: 'deepseek', name: 'DeepSeek' }], models: [{ id: 'glm-5.3', name: 'GLM-5.3' }], clients: [] } };
+  const page = loadConsoleView({ hash: '#usage-channels/glm-primary' }, { setInterval: () => 0, requestAnimationFrame: () => {}, fetchJson: () => Promise.resolve(loaded) }, consoleHandlerSetup());
+  const { U, HANDLERS, location } = page;
+  assert.deepEqual(Object.keys(HANDLERS).sort(), ['change', 'click', 'hashchange', 'keydown'], 'handlers captured from console.html');
+  const settle = () => new Promise((r) => setImmediate(r)); // 等 loadU → fetchJson → render 的微任务链跑完
+  const clickSeg = (seg, v) => HANDLERS.click({ target: { closest: (sel) => (sel === '[data-seg] button' ? { parentElement: { dataset: { seg } }, dataset: { v } } : null) } });
+  const changeUf = (uf, value) => HANDLERS.change({ target: { closest: (sel) => (sel === 'select[data-uf]' ? { dataset: { uf }, value } : null) } });
+  const filters = () => ({ prov: U.prov, range: U.range, model: U.model });
+
+  page.viewChannels(); // 直开带参 URL：首次进入采纳锚点 → 渠道定位 + 今天
+  await settle();
+  assert.deepEqual(filters(), { prov: 'glm-primary', range: 'today', model: '' }, 'first entry: channel located, range today');
+
+  clickSeg('uRange', '7d'); // 时间档 → 近7天
+  await settle();
+  assert.equal(U.range, '7d');
+  changeUf('model', 'glm-5.3'); // 再选模型：loadU 尾部的重渲染不得被残留锚点拉回
+  await settle();
+  assert.deepEqual(filters(), { prov: 'glm-primary', range: '7d', model: 'glm-5.3' }, 'manual range + model survive the refetch re-render');
+  assert.equal(U.loading, false, 'no re-adoption → no refetch storm');
+  assert.match(page.uFiltersHtml(), /value="glm-5.3" selected/, 'dropdown reflects manual selection');
+  changeUf('prov', 'deepseek'); // 手动换渠道同理
+  await settle();
+  assert.deepEqual(filters(), { prov: 'deepseek', range: '7d', model: 'glm-5.3' }, 'manual channel survives');
+  page.viewChannels(); // 自动刷新 / 切语言等同页重渲染：不重放
+  assert.deepEqual(filters(), { prov: 'deepseek', range: '7d', model: 'glm-5.3' }, 'same-page re-render keeps filters');
+
+  // 回概览再点同一张额度卡 = 真实导航（hash 两次变化）：hashchange 清「已采纳」标记 → 重新干净定位（419de39 的行为保留）
+  location.hash = '#overview'; HANDLERS.hashchange();
+  location.hash = '#usage-channels/glm-primary'; HANDLERS.hashchange();
+  await settle();
+  assert.deepEqual(filters(), { prov: 'glm-primary', range: 'today', model: '' }, 're-navigation re-locates cleanly');
+
+  // 子页签普通切页（无参 hash）不算重新定位：保留筛选
+  clickSeg('uRange', '7d'); changeUf('model', 'glm-5.3');
+  await settle();
+  location.hash = '#usage-trends'; HANDLERS.hashchange();
+  location.hash = '#usage-channels'; HANDLERS.hashchange();
+  await settle();
+  assert.deepEqual(filters(), { prov: 'glm-primary', range: '7d', model: 'glm-5.3' }, 'plain tab navigation keeps filters');
+});
+
 test('logs view: 口径切换后渠道和解 —— 订阅直连+claude → 经网关时渠道真实重置为全部并重拉（2026-11-05 线上反馈）', async () => {
   const calls = [];
   const served = { logs: [{ ts: '2026-11-05T08:00:00.000Z', kind: 'served', client: 'mac-pi', providerId: 'glm-primary', model: 'glm-5.3', upstreamModel: 'glm-5.3', ok: true, status: 200, latencyMs: 1000, usage: { input: 10, output: 10, cacheRead: 10, cacheWrite: 0 }, reported: true, cost: 0.001 }], filters: { providers: [{ id: 'glm-primary' }] }, totals: {}, modelNames: {} };
@@ -838,4 +1254,115 @@ test('logs view: 口径切换后渠道和解 —— 订阅直连+claude → 经�
   assert.ok(!calls[2].includes('provider='), 'refetch drops stale channel');
   assert.ok(calls[2].includes('kind=served'));
   assert.ok(LG.data.logs.length === 1 && LG.data.logs[0].providerId === 'glm-primary', 'data follows reconciled filter');
+});
+
+test('MG73 渲染层：统一 subBuckets 循环（claude 仅周桶 / gemini 5h+周）+ 按钮与图标走驱动元数据', () => {
+  const html = readFileSync(new URL('../src/dashboard/console.html', import.meta.url), 'utf8');
+  const block = html.split('<script>').slice(1).map((s) => s.split('</script>')[0]).find((s) => s.includes('quotaCard'));
+  assert.ok(block, 'console main script block not found');
+  const defs = block.slice(0, block.indexOf("document.addEventListener('change'"));
+  const sandbox = { matchMedia: () => ({ matches: false }), document: { querySelector: () => null, querySelectorAll: () => [], getElementById: () => ({ innerHTML: '' }), addEventListener() {}, documentElement: { classList: { toggle() {} } } } };
+  const { quotaCard, provIcon } = runInNewContext(defs + '\nS = { features: {}, dayClient: [] };\n({ quotaCard, provIcon })', sandbox);
+  const soon = new Date(Date.now() + 5 * 3600e3).toISOString();
+  // claude：分模型周额度（仅周桶）→ 每桶一行「本周额度 42%」，不出现 5 小时占位
+  const claude = quotaCard({
+    id: 'claude', name: 'Claude', driver: 'claude', type: 'claude', plan: 'Pro',
+    probe: { supported: true, fetchedAt: new Date().toISOString() },
+    quota: {
+      fiveHour: { usedPercent: 10, resetsAt: soon }, weekly: { usedPercent: 42, resetsAt: soon },
+      subBuckets: [
+        { id: 'claude-opus-4-5', label: 'Claude Opus 4.5', fiveHour: null, weekly: { usedPercent: 42, resetsAt: soon } },
+        { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', fiveHour: null, weekly: { usedPercent: 7, resetsAt: soon } },
+      ],
+    },
+  });
+  assert.match(claude, /5 小时额度/, '主窗口进度条保留');
+  assert.match(claude, /Claude Opus 4\.5 · 本周额度 42%/, '周桶摘要（无 5h 噪声）');
+  assert.match(claude, /Claude Haiku 4\.5 · 本周额度 7%/);
+  assert.doesNotMatch(claude, /Claude Opus 4\.5 · 5 小时/, '仅周桶不渲染 5 小时段');
+  assert.doesNotMatch(claude, /data-quota-req=/, 'claude 无按需采集按钮（supportsOnDemandRefresh=false）');
+  // gemini：第三方组（5h+周双桶）→ 一行摘要；按钮门控看 supportsOnDemandRefresh
+  const gemini = quotaCard({
+    id: 'gemini', name: 'Gemini', driver: 'gemini', type: 'gemini', plan: 'Ultra', supportsOnDemandRefresh: true,
+    probe: { supported: false },
+    quota: {
+      fiveHour: { usedPercent: 12, resetsAt: soon }, weekly: { usedPercent: 30, resetsAt: soon },
+      subBuckets: [{ id: 'claude-and-gpt-models', label: 'Claude and GPT models', fiveHour: { usedPercent: 50, resetsAt: soon }, weekly: { usedPercent: 0, resetsAt: soon } }],
+      fetchedAt: new Date().toISOString(),
+    },
+  });
+  assert.match(gemini, /Claude and GPT models · 5 小时 50% · 本周 0%/, '双桶摘要');
+  assert.match(gemini, /q-plan">Ultra</, '配置 plan 透出 Ultra');
+  assert.match(gemini, /data-quota-req="gemini"/, '按需采集按钮（supportsOnDemandRefresh 门控）');
+  assert.doesNotMatch(gemini, /data-probe=/, '观测位无探测按钮');
+  // 同一卡去掉 supportsOnDemandRefresh → 按钮消失（证明门控是元数据，不是厂商名）
+  const geminiNoMeta = quotaCard({
+    id: 'gemini', name: 'Gemini', driver: 'gemini', type: 'gemini', plan: 'Ultra',
+    probe: { supported: false }, quota: { fiveHour: { usedPercent: 12, resetsAt: soon }, weekly: { usedPercent: 30, resetsAt: soon }, fetchedAt: new Date().toISOString() },
+  });
+  assert.doesNotMatch(geminiNoMeta, /data-quota-req=/);
+  // provIcon：图标键来自 manifest 元数据（icon 优先，回退 driver / type）
+  assert.equal(provIcon({ id: 'g', icon: 'gemini' }).src, provIcon({ id: 'g', driver: 'gemini' }).src);
+  assert.equal(provIcon({ id: 'g', driver: 'claude' }).src, provIcon({ id: 'g', type: 'claude' }).src);
+  assert.equal(provIcon({ id: 'z', icon: 'glm' }).src, provIcon({ id: 'z', type: 'glm' }).src);
+  assert.equal(provIcon({ id: 'd', icon: 'deepseek' }).src, provIcon({ id: 'deepseek', driver: 'openai', type: 'openai' }).src, '元数据 icon 与旧口径 haystack 同解');
+  assert.equal(provIcon({ id: 'topo', icon: 'gemini' }).src, provIcon({ icon: 'gemini' }).src, '拓扑伪 provider 经 icon 解析（不再特判 id）');
+  assert.equal(provIcon({ id: 'gemini' }).src, provIcon({ id: 'anything' }).src, '无元数据时不回退 id 特判（同为默认图标）');
+});
+
+test('MG80 windowStats：数据层 — tiers 渠道附带 5h 窗口统计，余额渠道与未统计渠道不出现', () => {
+  // windowStats 注入自 internal-routes（deps.usageLog.queryWindowStats 快照，store.js 真实口径：
+  // 每渠道 6 个平铺计数 today/week/month × Activations/Resets）；只为有事件的渠道出条目
+  const base = { catalog: fixtureCatalog(), events: new EventLog(10), quotaStore: fixtureQuota(), registry: FIXTURE_REGISTRY };
+  const stats = {
+    'glm-primary': { todayActivations: 1, weekActivations: 5, monthActivations: 7, todayResets: 2, weekResets: 6, monthResets: 8 },
+    deepseek: { todayActivations: 9, weekActivations: 9, monthActivations: 9, todayResets: 9, weekResets: 9, monthResets: 9 },
+  };
+  const withStats = buildDashboardData({ ...base, windowStats: stats });
+  const byId = Object.fromEntries(withStats.providers.map((p) => [p.id, p]));
+  // tiers 订阅渠道（glm-primary）：原样附带该渠道的统计对象
+  assert.equal(byId['glm-primary'].quotaKind, 'tiers');
+  assert.deepEqual(byId['glm-primary'].windowStats, stats['glm-primary']);
+  // 同为 tiers 但快照无条目的渠道（glm-backup）：字段不出现（null 也不出现，前端按缺省不渲染）
+  assert.equal(byId['glm-backup'].quotaKind, 'tiers');
+  assert.ok(!('windowStats' in byId['glm-backup']));
+  // 余额渠道（deepseek）：即使 windowStats 里有该渠道的条目也不附带
+  assert.equal(byId.deepseek.quotaKind, 'balance');
+  assert.ok(!('windowStats' in byId.deepseek));
+  // 未注入 windowStats（null）：一律不出现
+  const bare = buildDashboardData(base);
+  for (const p of bare.providers) assert.ok(!('windowStats' in p));
+});
+
+test('MG80 windowStats 管线：/internal/dashboard 从 deps.usageLog 注入，未接线时缺省', async () => {
+  // ops 层不 import monitor：统计经 deps.usageLog（monitor 层 UsageLog）注入 ——
+  // 注入侧（internal-routes）只认 queryWindowStats 方法，网关其余路由不感知
+  const stats = { 'glm-primary': { todayActivations: 3, weekActivations: 4, monthActivations: 5, todayResets: 1, weekResets: 2, monthResets: 6 } };
+  const startWithUsageLog = (usageLog) => {
+    const handler = createRequestHandler({
+      config: { gateway: { host: '127.0.0.1', port: 0, keys: ['gw-test-key'] } },
+      catalog: fixtureCatalog(), events: new EventLog(10), quotaStore: fixtureQuota(), registry: FIXTURE_REGISTRY, usageLog,
+    });
+    return new Promise((resolve) => {
+      const server = http.createServer((req, res) => Promise.resolve(handler(req, res)).catch(() => res.destroy()));
+      server.listen(0, '127.0.0.1', () => resolve({ server, url: `http://127.0.0.1:${server.address().port}` }));
+    });
+  };
+  const gw = await startWithUsageLog({ queryWindowStats: () => stats });
+  try {
+    const resp = await fetch(gw.url + '/internal/dashboard');
+    assert.equal(resp.status, 200);
+    const data = await resp.json();
+    const byId = Object.fromEntries(data.providers.map((p) => [p.id, p]));
+    assert.deepEqual(byId['glm-primary'].windowStats, stats['glm-primary']);
+    assert.ok(!('windowStats' in byId.deepseek));
+  } finally { gw.server.close(); }
+  // 未接线（usageLog 无 queryWindowStats）→ 不崩、不附带
+  const bare = await startWithUsageLog({});
+  try {
+    const resp = await fetch(bare.url + '/internal/dashboard');
+    assert.equal(resp.status, 200);
+    const data = await resp.json();
+    for (const p of data.providers) assert.ok(!('windowStats' in p));
+  } finally { bare.server.close(); }
 });

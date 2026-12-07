@@ -136,6 +136,18 @@ test('classifyFailure / isRetriable edge cases', () => {
   assert.equal(classifyFailure(httpErr(502, 'x')), 'server_error');
   assert.equal(classifyFailure(httpErr(400, 'x')), 'client_error');
   assert.equal(classifyFailure(netErr('x')), 'network');
+  // 2026-11-25 RC2：显式 kind='network'（fetchUpstream 传输错误一律标记）
+  const explicitNet = new UpstreamError('network error: fetch failed', { kind: 'network' });
+  assert.equal(classifyFailure(explicitNet), 'network');
+  assert.ok(isRetriable(explicitNet));
+  // 包装后的 undici 超时错误（防锢位）：kind='timeout'，不喂熔断
+  const undiciTimeout = new UpstreamError('network error: fetch failed', { kind: 'timeout' });
+  assert.equal(classifyFailure(undiciTimeout), 'timeout');
+  assert.ok(isRetriable(undiciTimeout));
+  // 旧锢健回归：未知 code/name 仍归 unknown（编程 bug 不伪装成上游故障）
+  const wrappedBare = new UpstreamError('boom', { cause: Object.assign(new Error('boom'), {}) });
+  assert.equal(classifyFailure(wrappedBare), 'unknown');
+  assert.ok(!isRetriable(wrappedBare));
   assert.ok(isRetriable(httpErr(429, 'x')));
   assert.ok(isRetriable(httpErr(503, 'x')));
   assert.ok(!isRetriable(httpErr(401, 'x')));
@@ -146,4 +158,18 @@ test('classifyFailure / isRetriable edge cases', () => {
   const tErr = new UpstreamError('timeout after 300000ms', { kind: 'timeout' });
   assert.equal(classifyFailure(tErr), 'timeout');
   assert.ok(isRetriable(tErr));
+});
+
+test('attempts carry retryAfterMs from retryResponse (RC3)', async () => {
+  const e1 = new UpstreamError('http 429', { providerId: 'primary', status: 429 });
+  e1.retryResponse = { status: 429, body: '{}', retryAfterMs: 3600_000 };
+  const e2 = new UpstreamError('http 429', { providerId: 'backup', status: 429 });
+  e2.retryResponse = { status: 429, body: '{}', retryAfterMs: null };
+  const { attempts } = await runFallbackChain(chain, async (p) => {
+    if (p.id === 'primary') throw e1;
+    if (p.id === 'backup') throw e2;
+    return 'ok';
+  }, { onEvent: () => {} });
+  assert.equal(attempts.find((a) => a.providerId === 'primary').retryAfterMs, 3600_000);
+  assert.equal(attempts.find((a) => a.providerId === 'backup').retryAfterMs, null);
 });

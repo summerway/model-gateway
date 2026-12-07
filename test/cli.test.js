@@ -55,7 +55,10 @@ test('init: 生成 config.json + .env + .env.example + 数据目录，配置过 
   assert.ok(statSync(dirs.dataDir).isDirectory());
 
   // 最小配置必须过 validateConfig（卡片断言）
-  assert.doesNotThrow(() => validateConfig(JSON.parse(readFileSync(configPath, 'utf8'))));
+  const raw = JSON.parse(readFileSync(configPath, 'utf8'));
+  assert.equal(raw.providers[0].driver, 'openai');
+  assert.ok(!Object.hasOwn(raw.providers[0], 'type'));
+  assert.doesNotThrow(() => validateConfig(raw));
 
   const env = readEnvFile(envPath);
   assert.match(env.MODEL_GATEWAY_KEY ?? '', /^[0-9a-f]{64}$/);

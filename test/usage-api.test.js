@@ -90,8 +90,7 @@ test('/internal/keys: 配置顺序、missing/conflict 自检、脱敏、当日�
       { key: 'env:' + prefix + 'SECOND', app: 'shared', note: '' },
       { key: 'literal-test-key-9012', app: 'codex' },
     ] },
-    providers: [{ id: 'p', type: 'openai', baseUrl: 'http://localhost/v1/chat/completions', apiKeyRef: 'env:UPSTREAM', models: ['m1'] }],
-    jobs: { activate: { model: 'm1' } },
+    providers: [{ id: 'p', driver: 'openai', baseUrl: 'http://localhost/v1/chat/completions', apiKeyRef: 'env:UPSTREAM', models: ['m1'] }],
   });
   const handler = createRequestHandler({ config, catalog: { providers: [] }, events, usageLog });
   const { status, data } = await internalCall(handler, '/internal/keys');
@@ -127,7 +126,8 @@ test('/internal/keys: 配置顺序、missing/conflict 自检、脱敏、当日�
   } finally { gw.server.close(); }
 });
 
-test('/internal/keys: 与 usage 共用内部 IP 门禁，外部 IP 即使携 key 也 403', async () => {
+test('/internal/keys: 与 usage 共用内部 IP 门禁，外部 IP 即使携 key 也 403', async (t) => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 6, 12).getTime());
   const handler = createRequestHandler({ config: { gateway: { keys: [KEY] } }, catalog: { providers: [] }, events: new EventLog(10) });
   for (const path of ['/internal/keys', '/internal/usage']) {
     assert.equal((await internalCall(handler, path, '203.0.113.1', { authorization: `Bearer ${KEY}` })).status, 403);
@@ -136,6 +136,7 @@ test('/internal/keys: 与 usage 共用内部 IP 门禁，外部 IP 即使携 key
   assert.deepEqual(empty.data, {
     agents: [], devices: [], agentSource: { configured: false, version: null, loadedAt: null, stale: false, error: null },
     topology: { appGroups: [], collectors: [], directConnections: [] },
+    topologyActivity: { windowDays: 3, from: '2026-12-04', to: '2026-12-06', edges: [], modelsByProvider: {} },
     keys: [{ app: 'shared', device: null, deviceInfo: null, agent: null, note: null, status: 'ok', masked: '…-key', lastSeen: null, today: { requests: 0, tokens: 0 } }], extraClients: [],
   });
 });
@@ -566,6 +567,50 @@ test('usage api: provider=codex 归并 codex-local 订阅直连流量（OpenAI �
   }
 });
 
+test('usage api: provider IDs that match another driver do not expand to its observed aliases', async (t) => {
+  const usageLog = new UsageLog();
+  t.after(() => usageLog.close());
+  const providers = ['gemini', 'antigravity'].map((id) => ({ id, driver: 'openai', models: ['test-model'] }));
+  const ts = new Date(Date.now() - 1).toISOString();
+  for (const [index, { id }] of providers.entries()) {
+    usageLog.record({ ts, path: '/v1/chat/completions', kind: 'served', providerId: id, model: 'test-model',
+      usage: { input: 100 * (index + 1) }, reported: true, ok: true });
+  }
+  const gw = await gateway({ config: { gateway: { keys: [KEY] } }, catalog: { providers }, usageLog });
+  t.after(() => new Promise((resolve) => gw.server.close(resolve)));
+  const response = await call(gw.url, '/internal/usage?range=7d&provider=gemini', { key: null });
+  assert.equal(response.status, 200);
+  const { totals } = await response.json();
+  assert.equal(totals.tokens, 100);
+  assert.equal(totals.requests, 1);
+});
+
+test('usage api: custom monitor IDs include only unclaimed observed aliases', async (t) => {
+  const usageLog = new UsageLog();
+  t.after(() => usageLog.close());
+  const monitorProviders = [{ id: 'gemini-work', driver: 'gemini', models: [] }];
+  const providers = [];
+  const ts = new Date(Date.now() - 1).toISOString();
+  for (const [providerId, input] of [['gemini-work', 10], ['gemini', 20], ['antigravity', 40], ['unrelated', 80]]) {
+    usageLog.record({ ts, path: 'antigravity', kind: 'observed', device: 'mac', providerId, model: 'gemini-test',
+      usage: { input }, reported: true });
+  }
+  const gw = await gateway({ config: { gateway: { keys: [KEY] } }, catalog: { providers }, monitorProviders, usageLog });
+  t.after(() => new Promise((resolve) => gw.server.close(resolve)));
+  const query = async () => {
+    const response = await call(gw.url, '/internal/usage?range=7d&provider=gemini-work', { key: null });
+    assert.equal(response.status, 200);
+    return (await response.json()).totals;
+  };
+  const merged = await query();
+  assert.equal(merged.tokens, 70);
+  assert.equal(merged.subscriptionRecords, 3);
+  providers.push({ id: 'antigravity', driver: 'openai', models: ['test-model'] });
+  const scoped = await query();
+  assert.equal(scoped.tokens, 30);
+  assert.equal(scoped.subscriptionRecords, 2);
+});
+
 // ── 空名录 fail-open 回归（2026-10-30 生产事故：容器重启后 models.dev 拉取失败，
 // namesSnapshot() 返回空对象 {}（truthy），displayModelFilter 把所有无本地覆盖定价的
 // 模型判「未收录」全部剔除，daily 只剩 text-embedding-v4）──
@@ -638,7 +683,7 @@ test('MG26：agent × 设备 key —— served 记录按 key.device 归属设备
       { key: 'mg26-key-book', app: 'claude-code', device: 'macbook' },
       { key: 'mg26-key-biz', app: 'karakeep' },
     ] },
-    providers: [{ id: 'p', type: 'openai', baseUrl: 'http://localhost:1/v1/chat/completions', apiKeyRef: 'env:UPSTREAM', models: ['m1'] }],
+    providers: [{ id: 'p', driver: 'openai', baseUrl: 'http://localhost:1/v1/chat/completions', apiKeyRef: 'env:UPSTREAM', models: ['m1'] }],
     jobs: { activate: { enabled: false } },
   });
   const gw = await gateway({ config, catalog: { providers: [] }, usageLog });

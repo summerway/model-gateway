@@ -12,7 +12,7 @@ import { collectCodex, validateCodexBatch, syncCodex } from '../src/monitor/code
 import { createRequestHandler } from '../src/gateway/router.js';
 import { validateConfig } from '../src/config.js';
 
-const config = () => ({ jobs:{activate:{enabled:false},probe:{enabled:false}},gateway:{keys:[{key:'env:TEST_BUSINESS_KEY',app:'business'}]},providers:[{id:'p',type:'openai',baseUrl:'https://example.com/v1/chat/completions',apiKeyRef:'env:TEST_UPSTREAM_KEY',models:['m']}] });
+const config = () => ({ jobs:{activate:{enabled:false},probe:{enabled:false}},gateway:{keys:[{key:'env:TEST_BUSINESS_KEY',app:'business'}]},providers:[{id:'p',driver:'openai',baseUrl:'https://example.com/v1/chat/completions',apiKeyRef:'env:TEST_UPSTREAM_KEY',models:['m']}] });
 const candidate = () => ({kind:'upgrade',providerId:'p',family:'gpt',old:'m',model:'n',info:{cost:{input:1,output:2}}});
 function temp(t) { const dir=mkdtempSync(join(tmpdir(),'mgw-modern-')); t.after(()=>rmSync(dir,{recursive:true,force:true})); return dir; }
 function inbox(t, extra={}) { const dir=temp(t), configPath=join(dir,'config.json'); writeFileSync(configPath,JSON.stringify(config())); return new ModelInbox({file:join(dir,'inbox.json'),configPath,...extra}); }
@@ -27,6 +27,75 @@ test('Inbox applies only selected provider and rejects stale previews',async t=>
  const box=inbox(t,{onChange:()=>true});const cfg=config();cfg.providers.push({...cfg.providers[0],id:'other'});writeFileSync(box.configPath,JSON.stringify(cfg));
  await box.reconcile([candidate()]);const id=box.items[0].id;const stale=box.preview(id,'replace');writeFileSync(box.configPath,JSON.stringify({...cfg,note:'external edit'}));await assert.rejects(box.apply(stale.token),/配置已改变/);
  const preview=box.preview(id,'replace');await box.apply(preview.token);const out=JSON.parse(readFileSync(box.configPath));assert.deepEqual(out.providers.map(p=>p.models),[['n'],['m']]);assert.equal(box.items[0].status,'replaced');await assert.rejects(box.apply(preview.token),/预览已失效/);
+});
+test('Inbox replace 同步改写跨渠道 fallbackModelMap 引用（2026-11-18 升级被拦事故）',async t=>{
+ const box=inbox(t,{onChange:()=>true});const cfg=config();cfg.providers[0].models=['m','keep'];
+ cfg.providers.push({id:'glm',driver:'openai',baseUrl:'https://example.com/v1/chat/completions',apiKeyRef:'env:TEST_UPSTREAM_KEY',models:['g'],fallbackModelMap:{m:'g',keep:'g'}});
+ writeFileSync(box.configPath,JSON.stringify(cfg));
+ await box.reconcile([candidate()]);const pv=box.preview(box.items[0].id,'replace');
+ assert.deepEqual(pv.mapUpdates,[{section:'fallbackModelMap',providerId:'glm',key:'n',target:'g'},{section:'fallbackModelMap',providerId:'glm',key:'m',target:null}]);
+ await box.apply(pv.token);const out=JSON.parse(readFileSync(box.configPath));
+ assert.deepEqual(out.providers[0].models,['n','keep']);assert.deepEqual(out.providers[1].fallbackModelMap,{n:'g',keep:'g'});
+});
+test('Inbox replace 同步改名 modelMeta/pricing 并重定向跨条目 visionRouting（2026-11-19 悬空 key 事故）',async t=>{
+ const box=inbox(t,{onChange:()=>true,metadataFor:m=>m==='n'?{cost:{input:1,output:2},modalities:['text','image']}:null});const cfg=config();
+ cfg.providers[0].models=[{id:'v',modalities:['text'],visionRouting:{strategy:'reroute',target:'m'}},{id:'m',modalities:['text','image']}];
+ cfg.modelMeta={m:{contextWindow:100000,x_pi:{thinkingLevelMap:{high:'high'}}},v:{contextWindow:1}};
+ cfg.pricing={m:{input:0,output:0,cacheRead:0,cacheWrite:0},v:{input:0,output:0,cacheRead:0,cacheWrite:0}};
+ writeFileSync(box.configPath,JSON.stringify(cfg));
+ await box.reconcile([candidate()]);const pv=box.preview(box.items[0].id,'replace');
+ assert.ok(pv.mapUpdates.some(u=>u.section==='modelMeta'&&u.key==='n'&&u.key!=='m'));assert.ok(pv.mapUpdates.some(u=>u.section==='modelMeta'&&u.key==='m'&&u.target===null));
+ await box.apply(pv.token);const out=JSON.parse(readFileSync(box.configPath));
+ assert.deepEqual(out.modelMeta,{n:{contextWindow:100000,x_pi:{thinkingLevelMap:{high:'high'}}},v:{contextWindow:1}});
+ assert.deepEqual(out.pricing,{n:{input:0,output:0,cacheRead:0,cacheWrite:0},v:{input:0,output:0,cacheRead:0,cacheWrite:0}});
+ assert.deepEqual(out.providers[0].models,[{id:'v',modalities:['text'],visionRouting:{strategy:'reroute',target:'n'}},{id:'n',modalities:['text','image']}]);
+});
+test('Inbox remove 删除 modelMeta/pricing 覆盖并摘除跨条目 visionRouting 引用',async t=>{
+ const box=inbox(t,{onChange:()=>true});const cfg=config();
+ cfg.providers[0].models=[{id:'v',modalities:['text'],visionRouting:{strategy:'reroute',target:'m'}},{id:'m',modalities:['text','image']}];
+ cfg.modelMeta={m:{contextWindow:100000}};cfg.pricing={m:{input:0,output:0,cacheRead:0,cacheWrite:0}};
+ writeFileSync(box.configPath,JSON.stringify(cfg));
+ await box.reconcile([{kind:'retire',providerId:'p',family:'gpt',old:'m',model:'m',reason:'疑似退役'}]);
+ const pv=box.preview(box.items[0].id,'remove');
+ assert.ok(pv.mapUpdates.some(u=>u.section==='modelMeta'&&u.key==='m'&&u.target===null));assert.ok(pv.mapUpdates.some(u=>u.section==='pricing'&&u.key==='m'&&u.target===null));
+ await box.apply(pv.token);const out=JSON.parse(readFileSync(box.configPath));
+ assert.deepEqual(out.modelMeta,{});assert.deepEqual(out.pricing,{});
+ assert.deepEqual(out.providers[0].models,[{id:'v',modalities:['text']}]);
+});
+test('Inbox remove 清理跨渠道映射引用并写入落地事件',async t=>{
+ const recorded=[];const box=inbox(t,{onChange:()=>true,events:{record:(type,data)=>recorded.push([type,data])}});const cfg=config();cfg.providers[0].models=['m','keep'];
+ cfg.providers.push({id:'glm',driver:'openai',baseUrl:'https://example.com/v1/chat/completions',apiKeyRef:'env:TEST_UPSTREAM_KEY',models:['g'],fallbackModelMap:{m:'g',keep:'g'}});
+ writeFileSync(box.configPath,JSON.stringify(cfg));
+ await box.reconcile([{kind:'retire',providerId:'p',family:'gpt',old:'m',model:'m',reason:'疑似退役'}]);
+ const pv=box.preview(box.items[0].id,'remove');assert.deepEqual(pv.mapUpdates,[{section:'fallbackModelMap',providerId:'glm',key:'m',target:null}]);
+ await box.apply(pv.token);const out=JSON.parse(readFileSync(box.configPath));
+ assert.deepEqual(out.providers[0].models,['keep']);assert.deepEqual(out.providers[1].fallbackModelMap,{keep:'g'});
+ assert.deepEqual(recorded.find(([e])=>e==='model_inbox_applied')?.[1].mapUpdates,[{section:'fallbackModelMap',providerId:'glm',key:'m',target:null}]);
+});
+test('Inbox replace 在新模型声明 image 模态时摘除沿用的 visionRouting',async t=>{
+ const box=inbox(t,{onChange:()=>true,metadataFor:m=>m==='n'?{cost:{input:1,output:2},modalities:['text','image']}:null});const cfg=config();
+ cfg.providers[0].models=[{id:'m',modalities:['text'],visionRouting:{strategy:'reroute',target:'v'}},{id:'v',modalities:['text','image']}];
+ writeFileSync(box.configPath,JSON.stringify(cfg));
+ await box.reconcile([candidate()]);await box.apply(box.preview(box.items[0].id,'replace').token);
+ const out=JSON.parse(readFileSync(box.configPath));assert.deepEqual(out.providers[0].models,[{id:'n',modalities:['text']},{id:'v',modalities:['text','image']}]);
+});
+test('Inbox 配置校验失败以可读错误呈现',async t=>{
+ const box=inbox(t,{onChange:()=>true});const cfg=config();
+ cfg.providers[0].models=[{id:'m',modalities:['text','image'],visionRouting:{strategy:'reroute',target:'v'}},'v'];
+ writeFileSync(box.configPath,JSON.stringify(cfg));await box.reconcile([candidate()]);
+ assert.throws(()=>box.preview(box.items[0].id,'add'),/配置校验未通过/);
+});
+test('Inbox YAML 配置的映射引用维持 fail closed',async t=>{
+ const dir=temp(t);const configPath=join(dir,'config.yaml');
+ writeFileSync(configPath,['jobs:','  activate:','    enabled: false','  probe:','    enabled: false','gateway:','  keys:','    - key: env:TEST_BUSINESS_KEY','      app: business','providers:','  - id: p','    driver: openai','    baseUrl: https://example.com/v1/chat/completions','    apiKeyRef: env:TEST_UPSTREAM_KEY','    models:','      - m','  - id: glm','    driver: openai','    baseUrl: https://example.com/v1/chat/completions','    apiKeyRef: env:TEST_UPSTREAM_KEY','    models:','      - g','    fallbackModelMap:','      m: g',''].join('\n'));
+ const box=new ModelInbox({file:join(dir,'inbox.json'),configPath});await box.reconcile([candidate()]);
+ assert.throws(()=>box.preview(box.items[0].id,'replace'),/备用映射.*手动处理/);
+});
+test('Inbox YAML 配置的 modelMeta 引用维持 fail closed',async t=>{
+ const dir=temp(t);const configPath=join(dir,'config.yaml');
+ writeFileSync(configPath,['jobs:','  activate:','    enabled: false','  probe:','    enabled: false','gateway:','  keys:','    - key: env:TEST_BUSINESS_KEY','      app: business','modelMeta:','  m:','    contextWindow: 100000','providers:','  - id: p','    driver: openai','    baseUrl: https://example.com/v1/chat/completions','    apiKeyRef: env:TEST_UPSTREAM_KEY','    models:','      - m',''].join('\n'));
+ const box=new ModelInbox({file:join(dir,'inbox.json'),configPath});await box.reconcile([candidate()]);
+ assert.throws(()=>box.preview(box.items[0].id,'replace'),/模型元数据.*手动处理/);
 });
 test('Inbox reload failure rolls back config and records retryable failure',async t=>{
  const box=inbox(t,{onChange:()=>false,now:()=>now});await box.reconcile([candidate()]);const before=readFileSync(box.configPath,'utf8');
@@ -52,7 +121,7 @@ test('Inbox add retains old model and retirement removal validates nonempty list
  await box.reconcile([{...candidate(),kind:'retire',old:'n',model:'n'}]);assert.throws(()=>box.preview(box.items.find(i=>i.model==='n'&&i.kind==='retire').id,'remove'),/non-empty/);
 });
 test('YAML editing preserves comments and scopes structured models to one provider',()=>{
- const raw='jobs:\n  activate:\n    enabled: false\ngateway:\n  keys:\n    - env:TEST_GATEWAY_KEY\nproviders:\n  - id: p\n    type: openai\n    baseUrl: https://example.com/v1/chat/completions\n    apiKeyRef: env:TEST_UPSTREAM_KEY\n    models:\n      - id: m # retain this comment\n        modalities:\n          - text\n  - id: other\n    type: openai\n    baseUrl: https://example.com/v1/chat/completions\n    apiKeyRef: env:TEST_UPSTREAM_KEY\n    models:\n      - m\n';
+ const raw='jobs:\n  activate:\n    enabled: false\ngateway:\n  keys:\n    - env:TEST_GATEWAY_KEY\nproviders:\n  - id: p\n    driver: openai\n    baseUrl: https://example.com/v1/chat/completions\n    apiKeyRef: env:TEST_UPSTREAM_KEY\n    models:\n      - id: m # retain this comment\n        modalities:\n          - text\n  - id: other\n    driver: openai\n    baseUrl: https://example.com/v1/chat/completions\n    apiKeyRef: env:TEST_UPSTREAM_KEY\n    models:\n      - m\n';
  const next=editModels(raw,candidate(),'replace');assert.match(next,/- id: n # retain this comment/);assert.match(next,/modalities:\n          - text/);assert.match(next,/models:\n      - m/);
  const add=editModels(next,{...candidate(),old:'n',model:'x'},'add');assert.match(add,/- x/);
 });
@@ -65,39 +134,41 @@ test('discovery persistence failure retains previous durable Inbox without maili
  const box=inbox(t);await box.reconcile([candidate()]);const before=readFileSync(box.file,'utf8');box.save=()=>{throw new Error('disk full');};await assert.rejects(box.reconcile([{...candidate(),model:'next'}]),/disk full/);assert.equal(box.items.length,1);assert.equal(box.items[0].model,'n');assert.equal(readFileSync(box.file,'utf8'),before);
 });
 test('production guard with Inbox never auto-applies even with dryRun false',async t=>{
- const box=inbox(t);const p={id:'p',type:'codex',models:['gpt-6-sol']};writeFileSync(box.configPath,JSON.stringify({...config(),providers:[p]}));
+ const box=inbox(t);const p={id:'p',driver:'codex',models:['gpt-6-sol']};writeFileSync(box.configPath,JSON.stringify({...config(),providers:[p]}));
  const guard=new ModelGuard({providers:[p],jobs:{dryRun:false},configPath:box.configPath,statePath:join(dirnameFile(box.file),'guard.json'),inbox:box});
  guard.discover=async()=>({gpt:{'gpt-7-sol':{tier:'sol',version:7,cost:{input:1,output:1}}},glm:{},deepseek:{}});
  const before=readFileSync(box.configPath,'utf8');await guard.runOnce();assert.equal(readFileSync(box.configPath,'utf8'),before);assert.equal(box.snapshot().pending,1);assert.equal(guard.snapshot().dryRun,true);
 });
 test('Inbox upgrade discovery evaluates each provider independently',async t=>{
- const box=inbox(t),providers=[{id:'lower',type:'codex',models:['gpt-6-sol']},{id:'latest',type:'codex',models:['gpt-7-sol']}];const guard=new ModelGuard({providers,configPath:box.configPath,statePath:join(dirnameFile(box.file),'guard-per-provider.json'),inbox:box});guard.discover=async()=>({gpt:{'gpt-7-sol':{tier:'sol',version:7,cost:{input:1,output:1}}},glm:{},deepseek:{}});await guard.runOnce();assert.deepEqual(box.items.map(i=>i.providerId),['lower']);
+ const box=inbox(t),providers=[{id:'lower',driver:'codex',models:['gpt-6-sol']},{id:'latest',driver:'codex',models:['gpt-7-sol']}];const guard=new ModelGuard({providers,configPath:box.configPath,statePath:join(dirnameFile(box.file),'guard-per-provider.json'),inbox:box});guard.discover=async()=>({gpt:{'gpt-7-sol':{tier:'sol',version:7,cost:{input:1,output:1}}},glm:{},deepseek:{}});await guard.runOnce();assert.deepEqual(box.items.map(i=>i.providerId),['lower']);
 });
-test('claude display-list suggestions land in the claude section (JSON)',async t=>{
- const box=inbox(t,{onChange:()=>true});writeFileSync(box.configPath,JSON.stringify({...config(),claude:{enabled:false,models:['claude-opus-5-5']}}));
+test('claude display-list suggestions land in the claude provider entry (JSON)',async t=>{
+ const claudeCfg=(models)=>{const cfg=config();cfg.providers.push({id:'claude',driver:'claude',enabled:false,models});return cfg;};
+ const readClaude=(path)=>JSON.parse(readFileSync(path)).providers.find(p=>p.id==='claude');
+ const box=inbox(t,{onChange:()=>true});writeFileSync(box.configPath,JSON.stringify(claudeCfg(['claude-opus-5-5'])));
  const cand={kind:'upgrade',providerId:'claude',family:'claude',old:null,model:'claude-fable-5-2',info:{cost:{input:8,output:40}}};
  await box.reconcile([cand]);const id=box.items[0].id;
  const pv=box.preview(id,'add');assert.deepEqual(pv.before,['claude-opus-5-5']);assert.deepEqual(pv.after,['claude-opus-5-5','claude-fable-5-2']);
- await box.apply(pv.token);assert.deepEqual(JSON.parse(readFileSync(box.configPath)).claude.models,['claude-opus-5-5','claude-fable-5-2']);
+ await box.apply(pv.token);assert.deepEqual(readClaude(box.configPath).models,['claude-opus-5-5','claude-fable-5-2']);
  assert.deepEqual(JSON.parse(readFileSync(box.configPath)).providers[0].models,['m'],'providers untouched');
- const box2=inbox(t,{onChange:()=>true});writeFileSync(box2.configPath,JSON.stringify({...config(),claude:{enabled:false,models:['claude-opus-5-5']}}));
+ const box2=inbox(t,{onChange:()=>true});writeFileSync(box2.configPath,JSON.stringify(claudeCfg(['claude-opus-5-5'])));
  await box2.reconcile([{...cand,old:'claude-opus-5-5'}]);await box2.apply(box2.preview(box2.items[0].id,'replace').token);
- assert.deepEqual(JSON.parse(readFileSync(box2.configPath)).claude.models,['claude-fable-5-2']);
+ assert.deepEqual(readClaude(box2.configPath).models,['claude-fable-5-2']);
 });
 test('claude YAML display list edit is scoped and comment-safe',()=>{
- const raw='jobs:\n  activate:\n    enabled: false\ngateway:\n  keys:\n    - env:TEST_GATEWAY_KEY\nclaude:\n  enabled: false\n  models:\n    - claude-opus-5-5 # display slot\nproviders:\n  - id: p\n    type: openai\n    baseUrl: https://example.com/v1/chat/completions\n    apiKeyRef: env:TEST_UPSTREAM_KEY\n    models:\n      - m\n';
+ const raw='jobs:\n  activate:\n    enabled: false\ngateway:\n  keys:\n    - env:TEST_GATEWAY_KEY\nproviders:\n  - id: claude\n    driver: claude\n    enabled: false\n    models:\n      - claude-opus-5-5 # display slot\n  - id: p\n    driver: openai\n    baseUrl: https://example.com/v1/chat/completions\n    apiKeyRef: env:TEST_UPSTREAM_KEY\n    models:\n      - m\n';
  const add=editModels(raw,{kind:'upgrade',providerId:'claude',family:'claude',model:'claude-fable-5-2',info:{}},'add');
  assert.match(add,/claude-opus-5-5 # display slot/);assert.match(add,/- claude-fable-5-2/);assert.doesNotMatch(add,/- claude-fable-5-2-2026/);
  const rep=editModels(add,{kind:'upgrade',providerId:'claude',family:'claude',old:'claude-opus-5-5',model:'claude-sonnet-6',info:{}},'replace');
  assert.match(rep,/- claude-sonnet-6 # display slot/);assert.ok(!rep.includes('claude-opus-5-5'));
- const rawNoList='jobs:\n  activate:\n    enabled: false\ngateway:\n  keys:\n    - env:TEST_GATEWAY_KEY\nclaude:\n  enabled: false\nproviders:\n  - id: p\n    type: openai\n    baseUrl: https://example.com/v1/chat/completions\n    apiKeyRef: env:TEST_UPSTREAM_KEY\n    models:\n      - m\n';
+ const rawNoList='jobs:\n  activate:\n    enabled: false\ngateway:\n  keys:\n    - env:TEST_GATEWAY_KEY\nproviders:\n  - id: claude\n    driver: claude\n    enabled: false\n  - id: p\n    driver: openai\n    baseUrl: https://example.com/v1/chat/completions\n    apiKeyRef: env:TEST_UPSTREAM_KEY\n    models:\n      - m\n';
  const created=editModels(rawNoList,{kind:'upgrade',providerId:'claude',family:'claude',model:'claude-fable-5-2',info:{}},'add');
- assert.match(created,/claude:\n  models:\n    - claude-fable-5-2\n  enabled: false/);
+ assert.match(created,/id: claude\n    driver: claude\n    enabled: false\n    models:\n      - claude-fable-5-2/);
 });
 test('guard claude suggestion flows into Inbox with providerId claude and ref',async t=>{
- const box=inbox(t);writeFileSync(box.configPath,JSON.stringify({...config(),providers:[{id:'p',type:'codex',models:['gpt-6-sol']}],claude:{enabled:false,models:['claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5']}}));
- const claude={id:'claude',type:'claude',monitor:true,models:['claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5']};
- const guard=new ModelGuard({providers:[{id:'p',type:'codex',models:['gpt-6-sol']},claude],jobs:{dryRun:false},configPath:box.configPath,statePath:join(dirnameFile(box.file),'guard-claude.json'),inbox:box});
+ const box=inbox(t);writeFileSync(box.configPath,JSON.stringify({...config(),providers:[{id:'p',driver:'codex',models:['gpt-6-sol']},{id:'claude',driver:'claude',enabled:false,models:['claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5']}]}));
+ const claude={id:'claude',driver:'claude',monitor:true,models:['claude-opus-5-5','claude-sonnet-5-5','claude-haiku-5-5']};
+ const guard=new ModelGuard({providers:[{id:'p',driver:'codex',models:['gpt-6-sol']},claude],jobs:{dryRun:false},configPath:box.configPath,statePath:join(dirnameFile(box.file),'guard-claude.json'),inbox:box});
  guard.discover=async()=>({gpt:{},glm:{},deepseek:{},claude:{'claude-opus-5-5':{family:'claude',version:5.5,tier:'opus',cost:{input:4,output:20}},'claude-fable-5':{family:'claude',version:5,tier:'fable',cost:{input:10,output:50}},'claude-fable-5-2':{family:'claude',version:5.2,tier:'fable',cost:{input:8,output:40}},'claude-fable-5-2-20261109':{family:'claude',version:5.2,tier:'fable',cost:{input:8,output:40}}}});
  await guard.runOnce();
  const items=box.items.filter(i=>i.providerId==='claude');assert.equal(items.length,1);
@@ -205,12 +276,12 @@ test('new configuration is retained and collector credential requires env refere
  const cfg=validateConfig({...config(),codexUsage:{enabled:true,apiKeyRef:'env:TEST_SYNC_KEY'},modelInbox:{publicUrl:'https://gateway.example.com'}});assert.equal(cfg.codexUsage.enabled,true);assert.equal(cfg.modelInbox.publicUrl,'https://gateway.example.com');assert.throws(()=>validateConfig({...config(),codexUsage:{enabled:true,apiKeyRef:'literal-secret'}}),/apiKeyRef/);
 });
 test('HTTP receiver isolates sync credentials; Inbox write requires origin and CSRF',async t=>{
- const box=inbox(t);await box.reconcile([candidate()]);const log=new UsageLog({now:()=>now});process.env.TEST_SYNC_KEY='sync-test-only';t.after(()=>delete process.env.TEST_SYNC_KEY);
+ const box=inbox(t);await box.reconcile([candidate()]);const log=new UsageLog();/* 路由按真实时钟算 range 窗口，固定 now 会滑出 30 天 */process.env.TEST_SYNC_KEY='sync-test-only';t.after(()=>delete process.env.TEST_SYNC_KEY);
  const cfg=validateConfig({...config(),codexUsage:{enabled:true,apiKeyRef:'env:TEST_SYNC_KEY'}});
  const server=http.createServer(createRequestHandler({config:cfg,catalog:{providers:cfg.providers},inboxStore:box,usageLog:log}));await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());const base=`http://127.0.0.1:${server.address().port}`;
  const headers={'content-type':'application/json',authorization:'Bearer incorrect'};assert.equal((await fetch(base+'/internal/usage/codex',{method:'POST',headers,body:'{"events":[]}'})).status,401);
  headers.authorization='Bearer sync-test-only';assert.equal((await fetch(base+'/internal/usage/codex',{method:'POST',headers,body:'{"events":[]}'})).status,200);
- const body=JSON.stringify({events:[{id:'a'.repeat(64),ts:new Date(now).toISOString(),model:'gpt-6-sol',client:'app',usage:{input:10,output:5,cacheRead:0,cacheWrite:0}}]});
+ const body=JSON.stringify({events:[{id:'a'.repeat(64),ts:new Date().toISOString(),model:'gpt-6-sol',client:'app',usage:{input:10,output:5,cacheRead:0,cacheWrite:0}}]});
  assert.equal((await (await fetch(base+'/internal/usage/codex',{method:'POST',headers,body})).json()).imported,1);
  assert.equal((await (await fetch(base+'/internal/usage/codex',{method:'POST',headers,body})).json()).imported,0);
  const stats=await (await fetch(base+'/internal/usage?range=30d')).json();assert.equal(stats.totals.requests,0);assert.equal(stats.totals.failed,0);assert.equal(stats.totals.tokens,15);assert.equal(stats.clients[0].client,'codex');assert.ok(stats.filters.clients.includes('codex')); // 4e45c42 起写入归一：codex-local-* → codex
@@ -219,14 +290,26 @@ test('HTTP receiver isolates sync credentials; Inbox write requires origin and C
  Object.assign(headers,{origin:base,'x-inbox-csrf':box.csrf});assert.equal((await fetch(base+'/internal/inbox/preview',{method:'POST',headers,body:payload})).status,200);
  headers.origin='https://attacker.example';assert.equal((await fetch(base+'/internal/inbox/preview',{method:'POST',headers,body:payload})).status,403);
 });
-test('query cache reuses snapshots but invalidates for usage, pricing and catalog changes',async t=>{
+// 2026-12-01（docs/plan/2026-12-01-dashboard-load-perf.md P1-1）：纯 TTL 缓存，新写入不再即时失效
+// （旧版按 usageLog.revision 失效，有流量时几乎不命中）；定价刷新与目录换新仍即时失效；未注入 TTL = 不缓存
+test('query cache reuses snapshots within TTL, invalidates for pricing and catalog changes',async t=>{
  const cfg=validateConfig(config()),log=new UsageLog(),catalog={providers:cfg.providers},pricing={fetchedAt:'first',costOf:()=>0,costFor:()=>({}),typeFor:()=> 'chat'};
  let queries=0;const original=log.query.bind(log);log.query=q=>{queries++;return original(q);};
- const server=http.createServer(createRequestHandler({config:cfg,catalog,usageLog:log,pricing}));await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());const url=`http://127.0.0.1:${server.address().port}/internal/usage`;
+ const server=http.createServer(createRequestHandler({config:cfg,catalog,usageLog:log,pricing,monitorCacheTtlMs:60_000}));await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());const url=`http://127.0.0.1:${server.address().port}/internal/usage`;
  await (await fetch(url)).json();await (await fetch(url)).json();assert.equal(queries,1);
- log.record({ts:new Date(Date.now()-1000).toISOString(),model:'m'});const latest=await (await fetch(url)).json();assert.equal(queries,2);assert.equal(latest.totals.requests,1);
- pricing.fetchedAt='second';await (await fetch(url)).json();assert.equal(queries,3);
+ log.record({ts:new Date(Date.now()-1000).toISOString(),model:'m'});const stale=await (await fetch(url)).json();assert.equal(queries,1);assert.equal(stale.totals.requests,0); // TTL 内读旧快照
+ await (await fetch(url+'?includeClients=0')).json();assert.equal(queries,2); // 不同参数各自缓存
+ pricing.fetchedAt='second';const fresh=await (await fetch(url)).json();assert.equal(queries,3);assert.equal(fresh.totals.requests,1);
  catalog.providers=[...catalog.providers];await (await fetch(url)).json();assert.equal(queries,4);
+});
+test('query cache: no TTL injected → every request re-queries (write-then-read stays fresh)',async t=>{
+ const cfg=validateConfig(config()),log=new UsageLog(),catalog={providers:cfg.providers},pricing={fetchedAt:'first',costOf:()=>0,costFor:()=>({}),typeFor:()=> 'chat'};
+ let queries=0,clientQueries=0;const original=log.query.bind(log);log.query=q=>{queries++;return original(q);};
+ const oc=log.queryClients.bind(log);log.queryClients=q=>{clientQueries++;return oc(q);};
+ const server=http.createServer(createRequestHandler({config:cfg,catalog,usageLog:log,pricing}));await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());const url=`http://127.0.0.1:${server.address().port}/internal/usage`;
+ await (await fetch(url)).json();log.record({ts:new Date(Date.now()-1000).toISOString(),model:'m'});
+ assert.equal((await (await fetch(url)).json()).totals.requests,1);assert.equal(queries,2);assert.equal(clientQueries,2);
+ const lite=await (await fetch(url+'?includeClients=0')).json();assert.equal(clientQueries,2);assert.equal(lite.clients,null);assert.equal(lite.totals.requests,1); // 跳过 queryClients
 });
 
 test('usage response cache separates abort-only logs while preserving totals',async t=>{
@@ -329,4 +412,67 @@ test('new-series replace fails closed when the provider has no non-monitor refer
   writeFileSync(box.configPath, JSON.stringify(cfg));
   await box.reconcile([{ kind: 'upgrade', providerId: 'p', family: 'gpt', old: null, model: 'n', info: {} }]);
   assert.throws(() => box.preview(box.items[0].id, 'replace'), /没有可替换的参照模型/);
+});
+
+test('Inbox replace 多渠道共享旧模型（glm-primary + glm-backup）逐个升级不互相破坏 fallbackModelMap 与 modelMeta', async t => {
+  const box = inbox(t, {
+    onChange: () => true,
+    metadataFor: m => m === 'glm-5.4' ? { cost: null, type: null, modalities: ['text', 'image', 'video', 'pdf'] } : null,
+  });
+  const glmEntry = () => ({
+    id: 'glm-5.3', modalities: ['text'],
+    visionRouting: { strategy: 'reroute', target: 'glm-5.3-flash', uncertain: 'consumed' },
+  });
+  const cfg = {
+    jobs: { activate: { enabled: false }, probe: { enabled: false } },
+    gateway: { keys: [{ key: 'env:TEST_BUSINESS_KEY', app: 'business' }] },
+    providers: [
+      { id: 'codex', driver: 'codex', models: ['gpt-6.2-sol'] },
+      {
+        id: 'glm-primary', driver: 'glm', baseUrl: 'https://example.com/v1/chat/completions', apiKeyRef: 'env:TEST_UPSTREAM_KEY',
+        models: [glmEntry(), { id: 'glm-5.3-flash', modalities: ['text', 'image'] }],
+        fallbackModelMap: { 'gpt-6.2-sol': 'glm-5.3' },
+      },
+      {
+        id: 'glm-backup', driver: 'glm', baseUrl: 'https://example.com/v1/chat/completions', apiKeyRef: 'env:TEST_UPSTREAM_KEY',
+        models: [glmEntry(), { id: 'glm-5.3-flash', modalities: ['text', 'image'] }],
+        fallbackModelMap: { 'gpt-6.2-sol': 'glm-5.3' },
+      },
+    ],
+    modelMeta: { 'glm-5.3': { contextWindow: 136384, reasoning: true } },
+  };
+  writeFileSync(box.configPath, JSON.stringify(cfg));
+  await box.reconcile([
+    { kind: 'upgrade', providerId: 'glm-primary', family: 'glm', old: 'glm-5.3', model: 'glm-5.4', info: { cost: null } },
+    { kind: 'upgrade', providerId: 'glm-backup', family: 'glm', old: 'glm-5.3', model: 'glm-5.4', info: { cost: null } },
+  ]);
+  // 第一步：只替换 glm-primary —— glm-backup 的 fallbackModelMap 与 modelMeta['glm-5.3'] 保持完好
+  const p1 = box.items.find(i => i.providerId === 'glm-primary');
+  await box.apply(box.preview(p1.id, 'replace').token);
+  const after1 = JSON.parse(readFileSync(box.configPath, 'utf8'));
+  assert.deepEqual(after1.providers[1].models[0], { id: 'glm-5.4', modalities: ['text'] }, '新模型含 image 模态 → 摘除旧 visionRouting');
+  assert.deepEqual(after1.providers[1].fallbackModelMap, { 'gpt-6.2-sol': 'glm-5.4' });
+  assert.deepEqual(after1.providers[2].fallbackModelMap, { 'gpt-6.2-sol': 'glm-5.3' }, '未升级渠道的 target 不受影响');
+  assert.ok(after1.modelMeta['glm-5.3'] && after1.modelMeta['glm-5.4'], '双模型并存期 modelMeta 同时保留');
+
+  // 第二步：再替换 glm-backup —— 最后一个旧模型下线后清理 modelMeta['glm-5.3']
+  const p2 = box.items.find(i => i.providerId === 'glm-backup');
+  await box.apply(box.preview(p2.id, 'replace').token);
+  const after2 = JSON.parse(readFileSync(box.configPath, 'utf8'));
+  assert.deepEqual(after2.providers[2].models[0], { id: 'glm-5.4', modalities: ['text'] });
+  assert.deepEqual(after2.providers[2].fallbackModelMap, { 'gpt-6.2-sol': 'glm-5.4' });
+  assert.equal(after2.modelMeta['glm-5.3'], undefined, '最后一个渠道下线后旧 modelMeta 自动清理');
+  assert.deepEqual(after2.modelMeta['glm-5.4'], { contextWindow: 136384, reasoning: true });
+});
+test('daily/activity share one queryDaily read within TTL; /internal/keys cache invalidates on catalog change',async t=>{
+ const cfg=validateConfig(config()),log=new UsageLog(),catalog={providers:cfg.providers},pricing={fetchedAt:'first',costOf:()=>0.5,costFor:()=>({}),typeFor:()=> 'chat'};
+ log.record({ts:new Date(Date.now()-1000).toISOString(),model:'m',client:'app',usage:{input:1,output:1,cacheRead:0,cacheWrite:0},reported:true});
+ let daily=0,lite=0;const od=log.queryDaily.bind(log);log.queryDaily=q=>{daily++;return od(q);};
+ const ol=log.clientsToday.bind(log);log.clientsToday=()=>{lite++;return ol();};
+ const server=http.createServer(createRequestHandler({config:cfg,catalog,usageLog:log,pricing,monitorCacheTtlMs:60_000}));await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());const base=`http://127.0.0.1:${server.address().port}`;
+ for(const g of ['day,client,kind','day,model','day,provider,kind','day,device','day,client,model']){const d=await (await fetch(`${base}/internal/usage/daily?groupBy=${g}`)).json();assert.ok(d.rows.length>=1);}
+ const act=await (await fetch(`${base}/internal/usage/activity`)).json();assert.equal(act.stats.totalCost,0.5);
+ assert.equal(daily,1); // 6 个请求共享同一窗口的一次读取（行级 cost 一并缓存）
+ await (await fetch(`${base}/internal/keys`)).json();await (await fetch(`${base}/internal/keys`)).json();assert.equal(lite,1);
+ catalog.providers=[...catalog.providers];await (await fetch(`${base}/internal/keys`)).json();assert.equal(lite,2);
 });

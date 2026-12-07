@@ -61,14 +61,18 @@ export function validateSchema(schema, value, root = schema, path = '$') {
   return errors;
 }
 
-/** config 中声明的全部模型名（providers / claude / embeddings / imageGeneration / activate）。 */
+/** config 中声明的全部模型名（包括各 provider 的激活与图像模型）。 */
 export function declaredModels(raw) {
   const out = new Set();
-  for (const p of raw?.providers ?? []) for (const m of p?.models ?? []) out.add(typeof m === 'string' ? m : m?.id);
-  for (const m of raw?.claude?.models ?? []) out.add(m);
-  for (const m of raw?.embeddings?.models ?? []) out.add(m);
-  if (raw?.imageGeneration?.model) out.add(raw.imageGeneration.model);
-  for (const k of ['model', 'codexModel', 'claudeModel']) if (raw?.jobs?.activate?.[k]) out.add(raw.jobs.activate[k]);
+  for (const provider of raw?.providers ?? []) {
+    for (const model of provider?.models ?? []) out.add(typeof model === 'string' ? model : model?.id);
+    if (provider?.endpoints?.images?.model) out.add(provider.endpoints.images.model);
+    if (provider?.driver !== 'gemini') {
+      for (const model of [provider?.activation?.model, provider?.activation?.fallbackModel]) {
+        if (model && model !== 'auto') out.add(model);
+      }
+    }
+  }
   out.delete(undefined);
   return [...out];
 }

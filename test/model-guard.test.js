@@ -15,9 +15,11 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   classifyModel, evergreenTier, buildUniverse, priceOk, planChanges,
-  detectRetired, applyToConfig, ModelGuard, buildReport,
+  detectRetired, applyToConfig, ModelGuard, buildReport, FAMILIES,
 } from '../src/ops/jobs/model-guard.js';
 import { EventLog } from '../src/events.js';
+import { loadConfig } from '../src/config.js';
+import { ModelInbox } from '../src/ops/model-inbox.js';
 
 // ── 发现 ────────────────────────────────────────────────────────
 
@@ -240,7 +242,9 @@ test('planChanges: 同 tier 版本不更新 → 忽略；跨 tier 不比价', ()
 // ── 退役检测 ────────────────────────────────────────────────────
 
 const DS_PROVIDER = {
-  id: 'deepseek', type: 'openai',
+  // 生产 config.js 归一化：deepseek 渠道 driver='deepseek'（type 兼容回退 'openai'）；
+  // detectRetired 按驱动分发（无 driver 回退 type），deepseek 探测由此驱动
+  id: 'deepseek', driver: 'deepseek', type: 'openai',
   baseUrl: 'https://api.deepseek.com/v1/chat/completions',
   apiKeyRef: 'env:TEST_DS_KEY',
   models: ['deepseek-v4-pro', 'deepseek-v4-flash'],
@@ -251,6 +255,24 @@ const GLM_PROVIDER = {
   apiKeyRef: 'env:TEST_GLM_KEY',
   models: ['glm-5.3', 'glm-5.3-flash'],
 };
+
+test('detectRetired probes models classified by the supplied discovery families', async (t) => {
+  process.env.TEST_GLM_KEY = 'k';
+  t.after(() => { delete process.env.TEST_GLM_KEY; });
+  const model = 'glm-5.4-air';
+  const families = { ...FAMILIES, glm: { ...FAMILIES.glm, tiers: { ...FAMILIES.glm.tiers, air: 'air' } } };
+  const probes = [];
+  const retired = await detectRetired({
+    providers: [{ ...GLM_PROVIDER, models: [model] }], universe: { glm: { [model]: {} } }, families,
+    fetchImpl: async (_url, init) => {
+      const { model, max_tokens } = JSON.parse(init.body);
+      probes.push({ model, max_tokens });
+      return new Response(null, { status: 404 });
+    },
+  });
+  assert.deepEqual(probes, [{ model, max_tokens: 1 }]);
+  assert.deepEqual(retired, [{ family: 'glm', model, providerId: GLM_PROVIDER.id, evidence: 'probe HTTP 404' }]);
+});
 
 test('detectRetired: deepseek 官方列表消失 → 退役', async () => {
   process.env.TEST_DS_KEY = 'k';
@@ -321,6 +343,70 @@ test('detectRetired: glm 响应 model 字段漂移（静默重映射）→ 退�
   }
 });
 
+test('detectRetired: 驱动分发 —— driver 优先、type 回退；无 discovery 能力的驱动（openai 通用）跳过', async () => {
+  process.env.TEST_DS_KEY = 'k';
+  process.env.TEST_GLM_KEY = 'k';
+  try {
+    // openai 通用 provider（旧部署形态：只有 type，无 driver）—— openai 驱动
+    // discovery:false，即便指向 deepseek 端点也不被探测
+    const generic = { id: 'generic-openai', type: 'openai', baseUrl: 'https://api.deepseek.com/v1/chat/completions', apiKeyRef: 'env:TEST_DS_KEY', models: ['deepseek-v4-pro'] };
+    // 显式 driver 声明分发到 discovery 驱动：deepseek → 官方 /models 全量比对
+    const ds = { ...DS_PROVIDER };
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      return new Response(JSON.stringify({ data: [{ id: 'deepseek-v4-pro' }, { id: 'deepseek-v4-flash' }] }), { status: 200 });
+    };
+    const retired = await detectRetired({ providers: [generic, ds], universe: { deepseek: { 'deepseek-v4-pro': {} } }, fetchImpl });
+    assert.deepEqual(retired, []);
+    assert.deepEqual(calls, ['https://api.deepseek.com/v1/models'], '只有 deepseek 驱动的 provider 被探测');
+
+    // type 回退：glm 生产归一化后 driver=type='glm'，分发到 glm 1-token 探测驱动
+    const glmByType = { ...GLM_PROVIDER };
+    let glmProbes = 0;
+    const glmFetch = async (url, init) => {
+      if (init?.method === 'POST') glmProbes += 1;
+      return new Response(JSON.stringify({ model: JSON.parse(init.body).model, choices: [] }), { status: 200 });
+    };
+    const retiredGlm = await detectRetired({ providers: [glmByType], universe: { glm: { 'glm-5.3': {} } }, fetchImpl: glmFetch });
+    assert.deepEqual(retiredGlm, []);
+    assert.equal(glmProbes, 2, 'glm 驱动按目录逐模型探测');
+  } finally {
+    delete process.env.TEST_DS_KEY;
+    delete process.env.TEST_GLM_KEY;
+  }
+});
+
+test('ModelGuard: 巡检分发走 discovery 驱动 —— 家族清单与 codex 豁免探测来自驱动', async () => {
+  const providers = [{ id: 'glm-main', driver: 'glm', baseUrl: 'https://x/chat/completions', apiKeyRef: 'env:TEST_MG_D_KEY', models: ['glm-5.3'] }];
+  const { cfgPath } = await makeConfigDir({ providers, baselineState: { models: { gpt: { 'gpt-6-sol': {} }, glm: { 'glm-5.3': {} }, deepseek: { 'deepseek-v4-pro': {} }, claude: {} } } });
+  process.env.TEST_MG_D_KEY = 'k';
+  const events = new EventLog(50);
+  const probed = [];
+  try {
+    const guard = new ModelGuard({
+      providers, jobs: { modelGuard: { enabled: true, dryRun: true } },
+      configPath: cfgPath, events,
+      fetch: async (url, init) => {
+        if (String(url) === 'https://models.dev/api.json') {
+          return new Response(JSON.stringify(modelsDevApi({})), { status: 200 });
+        }
+        probed.push(JSON.parse(init.body).model);
+        return new Response(JSON.stringify({ model: JSON.parse(init.body).model, choices: [] }), { status: 200 });
+      },
+    });
+    const r = await guard.runOnce();
+    assert.deepEqual(probed, ['glm-5.3'], 'glm 驱动被探测（1-token 探测来自 discovery.js）');
+    assert.equal(r.retired.length, 0);
+    // 驱动家族清单进 state 快照（gpt/glm/deepseek/claude 四家族，与 FAMILIES 镜像）
+    const state = JSON.parse(await fs.readFile(path.join(path.dirname(cfgPath), 'model-guard-state.json'), 'utf8'));
+    assert.deepEqual(Object.keys(state.models).sort(), ['claude', 'deepseek', 'glm', 'gpt']);
+    assert.ok(state.models.gpt['gpt-6-sol'], 'openai 主源照常进 gpt 桶');
+  } finally {
+    delete process.env.TEST_MG_D_KEY;
+  }
+});
+
 test('detectRetired: glm 429/5xx 不算退役证据；codex(gpt) 豁免不探测', async () => {
   process.env.TEST_GLM_KEY = 'k';
   const glmProvider = { ...GLM_PROVIDER, models: ['glm-5.3'] };
@@ -345,14 +431,19 @@ test('detectRetired: glm 429/5xx 不算退役证据；codex(gpt) 豁免不探测
 
 // ── 落地（只改网关 config）──────────────────────────────────────
 
-test('applyToConfig: JSON 配置 — replace 改 models、retired 删除；不动其他字段', async () => {
+test('applyToConfig: JSON replace and retire leave monitor and disabled providers without models unchanged', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-cfg-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const cfgPath = path.join(dir, 'config.json');
+  const gemini = { id: 'gemini', driver: 'gemini', plan: 'Ultra' };
+  const disabled = { id: 'disabled', driver: 'openai', enabled: false };
   await fs.writeFile(cfgPath, JSON.stringify({
-    gateway: { keys: ['k'] },
+    gateway: { keys: ['env:GW_KEY'] },
     providers: [
-      { id: 'glm-main', type: 'glm', baseUrl: 'https://x/chat/completions', apiKeyRef: 'env:K', models: ['glm-5.3', 'glm-5.3-flash'] },
-      { id: 'ds', type: 'openai', baseUrl: 'https://y/chat/completions', apiKeyRef: 'env:K2', models: ['deepseek-flash'] },
+      { id: 'glm-main', driver: 'glm', baseUrl: 'https://x/chat/completions', apiKeyRef: 'env:K', models: ['glm-5.3', 'glm-5.3-flash'] },
+      { id: 'ds', driver: 'deepseek', baseUrl: 'https://y/chat/completions', apiKeyRef: 'env:K2', models: ['deepseek-flash', 'deepseek-v4-pro'] },
+      gemini,
+      disabled,
     ],
   }));
   const actions = [{ type: 'replace', family: 'glm', old: 'glm-5.3', new: 'glm-6', info: {}, oldinfo: {} }];
@@ -360,9 +451,11 @@ test('applyToConfig: JSON 配置 — replace 改 models、retired 删除；不�
   const { changed } = await applyToConfig({ actions, retired, configPath: cfgPath });
   const after = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
   assert.deepEqual(after.providers[0].models, ['glm-6', 'glm-5.3-flash']);
-  assert.deepEqual(after.providers[1].models, []);
+  assert.deepEqual(after.providers[1].models, ['deepseek-v4-pro']);
+  assert.deepEqual(after.providers.slice(2), [gemini, disabled]);
+  assert.deepEqual(loadConfig(dir).providers.map(provider => provider.id), ['glm-main', 'ds']);
   // 其他字段不动
-  assert.equal(after.gateway.keys[0], 'k');
+  assert.equal(after.gateway.keys[0], 'env:GW_KEY');
   assert.equal(after.providers[0].baseUrl, 'https://x/chat/completions');
   assert.ok(changed.some((c) => c.includes('glm-5.3 → glm-6')));
   assert.ok(changed.some((c) => c.includes('-deepseek-flash')));
@@ -720,13 +813,16 @@ test('planChanges: claude 同版正式名/日期别名并列 → 升级目标取
   assert.equal(actions[0].new, 'claude-fable-5-2');
 });
 
-test('applyToConfig: claude 监控节 JSON — replace 换展示位 id（providers 不受影响）', async () => {
+test('applyToConfig: replace Claude display model without changing Codex', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-claude-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const cfgPath = path.join(dir, 'config.json');
   await fs.writeFile(cfgPath, JSON.stringify({
-    gateway: { keys: ['k'] },
-    claude: { enabled: false, models: ['claude-fable-5-1'] },
-    providers: [{ id: 'codex', type: 'codex', models: ['gpt-6-sol'] }],
+    gateway: { keys: ['env:GW_KEY'] },
+    providers: [
+      { id: 'codex', driver: 'codex', models: ['gpt-6-sol'] },
+      { id: 'claude', driver: 'claude', enabled: false, models: ['claude-fable-5-1'] },
+    ],
   }, null, 2));
   await applyToConfig({
     actions: [{ type: 'replace', family: 'claude', old: 'claude-fable-5-1', new: 'claude-fable-5-2' }],
@@ -734,9 +830,42 @@ test('applyToConfig: claude 监控节 JSON — replace 换展示位 id（provide
     configPath: cfgPath,
   });
   const after = JSON.parse(await fs.readFile(cfgPath, 'utf8'));
-  assert.deepEqual(after.claude.models, ['claude-fable-5-2']);
+  assert.deepEqual(after.providers[1].models, ['claude-fable-5-2']);
   assert.deepEqual(after.providers[0].models, ['gpt-6-sol']);
 });
+
+for (const format of ['json', 'yaml']) {
+  test(`Inbox approves a Claude model upgrade on unified ${format} providers by ID`, async t => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-inbox-claude-'));
+    t.after(() => fs.rm(dir, { recursive: true, force: true }));
+    const configPath = path.join(dir, `config.${format}`);
+    const codex = { id: 'codex', driver: 'codex', models: ['claude-fable-5-1'] };
+    const claude = { id: 'claude-max', driver: 'claude', credentialFile: '/credentials.json', sessionDir: '/sessions', models: ['claude-fable-5-1'] };
+    const raw = { gateway: { keys: ['env:GW_KEY'] }, providers: [codex, claude] };
+    const text = format === 'json' ? JSON.stringify(raw, null, 2) + '\n' : [
+      'gateway:', '  keys:', '    - env:GW_KEY', 'providers:',
+      '  - id: codex', '    driver: codex', '    models:', '      - claude-fable-5-1',
+      '  - id: claude-max', '    driver: claude', '    credentialFile: /credentials.json', '    sessionDir: /sessions',
+      '    models:', '      - claude-fable-5-1 # display only', '',
+    ].join('\n');
+    await fs.writeFile(configPath, text);
+    let reloaded;
+    const inbox = new ModelInbox({ file: path.join(dir, 'inbox.json'), configPath, onChange: () => { reloaded = loadConfig(dir); } });
+    await inbox.reconcile([{ providerId: 'claude-max', kind: 'upgrade', old: 'claude-fable-5-1', model: 'claude-fable-5-2' }]);
+    const preview = inbox.preview(inbox.items[0].id, 'replace');
+    assert.equal(preview.providerId, 'claude-max');
+    assert.deepEqual(preview.before, ['claude-fable-5-1']);
+    assert.deepEqual(preview.after, ['claude-fable-5-2']);
+    assert.equal(await fs.readFile(configPath, 'utf8'), text);
+    await inbox.apply(preview.token);
+    assert.equal(inbox.items[0].status, 'replaced');
+    assert.deepEqual(reloaded.claude.models, ['claude-fable-5-2']);
+    assert.deepEqual(reloaded.providers[0].models, codex.models);
+    const written = await fs.readFile(configPath, 'utf8');
+    if (format === 'yaml') assert.equal(written, text.replace('claude-fable-5-1 #', 'claude-fable-5-2 #'));
+    else assert.deepEqual(JSON.parse(written), { ...raw, providers: [codex, { ...claude, models: ['claude-fable-5-2'] }] });
+  });
+}
 
 test('ModelGuard: claude 监控伪 provider — 新 tier 出现在建议里，零外呼探测', async () => {
   const providers = [
@@ -775,4 +904,48 @@ test('ModelGuard: claude 监控伪 provider — 新 tier 出现在建议里，�
   // 已部署三档已是最高版：无升级/退役动作，claude 不产生任何探测请求
   assert.equal(r.actions.filter((a) => a.type !== 'notify_new_family').length, 0);
   assert.equal(r.retired.length, 0);
+});
+
+// ── GLM Coding Plan 套餐补充源（2026-11-26：GLM-5.4 仅上架 coding-plan 且 0/0 无报告修复）──
+
+test('buildUniverse: glm 从 zai-coding-plan / zhipuai-coding-plan 发现主源未上架模型（cost=null），不覆盖主源按量价', () => {
+  const api = {
+    zai: { models: {
+      'glm-5.3': { cost: { input: 1.4, output: 4.4, cache_read: 0.26 }, modalities: { input: ['text'], output: ['text'] }, limit: { context: 1000000, output: 131072 }, release_date: '2026-08-14' },
+      'glm-5.3-flash': { cost: { input: 0.15, output: 0.5 }, release_date: '2026-08-26' },
+    } },
+    'zai-coding-plan': { models: {
+      'glm-5.3': { cost: { input: 0, output: 0 }, release_date: '2026-08-14' }, // 主源已有：绝不覆盖
+      'glm-5.4': { cost: { input: 0, output: 0 }, modalities: { input: ['text', 'image', 'video', 'pdf'], output: ['text'] }, limit: { context: 1000000, output: 131072 }, release_date: '2026-11-23' },
+      'glm-5.2': { cost: { input: 0, output: 0 }, status: 'deprecated' },
+    } },
+    'zhipuai-coding-plan': { models: {
+      'glm-5.5': { cost: { input: 0, output: 0 }, release_date: '2026-12-01' }, // zai-coding-plan 没有时继续兜底
+    } },
+  };
+  const u = buildUniverse(api);
+  assert.deepEqual(u.glm['glm-5.3'].cost, { input: 1.4, output: 4.4, cacheRead: 0.26, cacheWrite: 0 });
+  assert.equal(u.glm['glm-5.4'].version, 5.4);
+  assert.equal(u.glm['glm-5.4'].tier, 'base');
+  assert.equal(u.glm['glm-5.4'].cost, null, '套餐 0/0 记为 null 而非免费 $0');
+  assert.equal(u.glm['glm-5.4'].released, '2026-11-23');
+  assert.deepEqual(u.glm['glm-5.4'].modalities, { input: ['text', 'image', 'video', 'pdf'], output: ['text'] });
+  assert.equal(u.glm['glm-5.5'].cost, null);
+});
+
+test('planChanges & buildReport: 套餐模型（info.cost=null）→ parallel 人工确认，priceOk 返回 false 且报告不抛错', () => {
+  const universe = buildUniverse({
+    zai: { models: { 'glm-5.3': { cost: { input: 1.4, output: 4.4 } } } },
+    'zai-coding-plan': { models: { 'glm-5.4': { cost: { input: 0, output: 0 }, release_date: '2026-11-23' } } },
+  });
+  assert.equal(priceOk(universe.glm['glm-5.3'], universe.glm['glm-5.4'], 1.3), false);
+  const actions = planChanges(universe, { models: { glm: { 'glm-5.3': {} } } }, { threshold: 1.3, deployed: ['glm-5.3'] });
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].type, 'parallel');
+  assert.equal(actions[0].old, 'glm-5.3');
+  assert.equal(actions[0].new, 'glm-5.4');
+  assert.match(actions[0].reason, /套餐模型/);
+  const report = buildReport({ universe, actions, dryRun: true });
+  assert.match(report, /glm-5\.4/);
+  assert.match(report, /1\.4 → \?/);
 });

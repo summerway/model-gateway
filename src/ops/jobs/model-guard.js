@@ -16,11 +16,12 @@
  *     （改网关目录）；超限或旧价未知 → parallel（人工决策）；全新系列 → 报告。
  *     各 family 语义统一，账号可用性（订阅状态等）不阻碍目录升级（用户裁决
  *     2026-10-01：不能因为暂时用不了模型就不升级模型）
- *  3. 退役检测：
+ *  3. 退役检测（按 provider 驱动分发，语义在 src/providers 各驱动的 discovery.js）：
  *     - deepseek：官方 /v1/models 列表为权威（不在列表即退役）
  *     - glm：列表不可靠（退役模型仍列出但静默重映射），对目录中已部署模型发
  *       1-token 探测，响应 model 字段漂移（请求 glm-4.7 实回 glm-5.3-flash）即退役
- *     - gpt/codex：不检测（原生 OAuth，models.dev 目录与实际可用性脱钩）
+ *     - gpt/codex、claude：不检测（原生 OAuth / 订阅档位，目录与实际可用性脱钩）
+ *     - openai 等无 discovery 能力的驱动：跳过
  *  4. state.json 持久化：models 降级为纯“已见过”去重集合（notify_new_family
  *     只报告一次）+ retired 名单（models.dev 目录滞后条目防重复报告）。
  *     statePath 可注入（构造参数；server 侧 MODEL_GUARD_STATE_FILE 优先，
@@ -38,8 +39,12 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { resolveRef } from '../../config.js';
 import { sendMail } from '../notify.js';
+import { MODELS_DEV_URL } from '../../providers/shared/models-dev.js';
+import { getManifest, listManifests, loadDiscoveryDriver } from '../../providers/index.js';
 
-export const MODELS_DEV_URL = 'https://models.dev/api.json';
+// 向后兼容：models.dev 常量已迁至 src/providers/shared/models-dev.js（monitor 层
+// pricing.js 从那里取，消除 monitor → ops 跨层 import）；此处置导出保持旧导入路径可用。
+export { MODELS_DEV_URL };
 export const DEFAULT_THRESHOLD = 1.3;
 
 // 跟踪的模型系列：family → 品牌匹配 + 定位键（gpt/glm/deepseek 与 python 版 FAMILIES 对齐；
@@ -55,6 +60,10 @@ export const FAMILIES = {
   },
   glm: {
     modelsdev: 'zai',
+    // 订阅套餐补充源（按序兜底，主源已收录的模型绝不覆盖）：
+    // 2026-11-23 GLM-5.4 先向 Coding Plan 订阅开放、未上架按量 API（zai），
+    // models.dev 仅收录在 zai-coding-plan / zhipuai-coding-plan 且 cost 为 0/0。
+    planModelsdev: ['zai-coding-plan', 'zhipuai-coding-plan'],
     pattern: /^glm-(\d+(?:\.\d+)?)(?:-(flash|flashx|air|turbo|v))?$/,
     tiers: { '': 'base', flash: 'flash' },
   },
@@ -73,6 +82,23 @@ export const FAMILIES = {
     tierFirst: true,
   },
 };
+
+/** 运行时家族清单：按驱动清单加载每个 discovery 能力驱动的 familyDef
+ *  （src/providers/{glm,deepseek,codex,claude}/discovery.js，与上面 FAMILIES 镜像）。
+ *  ModelGuard 运行时（discover / inspect）用它驱动，家族模式演进只需改驱动；
+ *  同步导出的 FAMILIES 仍作为 classifyModel/planChanges 等纯函数的默认参数供单测直调。
+ *  驱动加载失败（模块缺失/契约校验不过）时跳过该家族 —— 下次调用重试，不炸巡检。 */
+async function loadDiscoveryFamilies() {
+  const out = {};
+  for (const manifest of listManifests()) {
+    if (!manifest.capabilities?.discovery) continue; // 无 discovery 能力（openai/dashscope/gemini）
+    try {
+      const disc = await loadDiscoveryDriver(manifest.driver);
+      if (disc) out[disc.family] = disc.familyDef;
+    } catch { /* 加载失败：该家族本轮缺席，下轮重试 */ }
+  }
+  return out;
+}
 
 /** 模型 id → {family, version, tier}；未跟踪系列/变体返回 null。 */
 export function classifyModel(modelId, families = FAMILIES) {
@@ -119,6 +145,34 @@ export function evergreenTier(modelId, families = FAMILIES) {
   return null;
 }
 
+function extractUniverseEntry(cls, info, { allowZeroCost = false } = {}) {
+  const cost = info?.cost ?? {};
+  const hasCost = Boolean(cost.input || cost.output);
+  if (!hasCost && !allowZeroCost) return null; // 主源无计费信息无法比价
+  return {
+    family: cls.family,
+    version: cls.version,
+    tier: cls.tier,
+    // 套餐补充源的 0/0 代表「套餐内含、无按量单价」而非免费 $0：置 null 交人工确认，
+    // 避免 priceOk 误判为降价 100% 自动替换或对比表误报 ↓100%
+    cost: hasCost ? {
+      input: cost.input || 0,
+      output: cost.output || 0,
+      cacheRead: cost.cache_read || 0,
+      cacheWrite: cost.cache_write || 0,
+    } : null,
+    modalities: info?.modalities ?? null,
+    type: info?.type ?? null,
+    ctx: info?.limit?.context ?? info?.limit_context ?? null,
+    maxout: info?.limit?.output ?? info?.limit_output ?? null,
+    // 发布时间与生命周期标记（对比卡展示）：models.dev 的 release_date 是
+    // YYYY-MM-DD；status: 'deprecated' 是上游已弃用条目（如 deepseek-v4-flash
+    // 是 v4.1-flash 的弃用别名，其 release_date/description 系 1017 快照拷贝）
+    released: info?.release_date ?? null,
+    status: info?.status ?? null,
+  };
+}
+
 /** models.dev api.json → {family: {model_id: info}}（价格单位 美元/百万 Token）。 */
 export function buildUniverse(apiJson, families = FAMILIES) {
   const out = {};
@@ -128,28 +182,18 @@ export function buildUniverse(apiJson, families = FAMILIES) {
     for (const [mid, info] of Object.entries(prov)) {
       const cls = classifyModel(mid, { [fam]: cfg });
       if (!cls || cls.family !== fam) continue;
-      const cost = info?.cost ?? {};
-      if (!cost.input && !cost.output) continue; // 无计费信息无法比价
-      found[mid] = {
-        family: cls.family,
-        version: cls.version,
-        tier: cls.tier,
-        cost: {
-          input: cost.input || 0,
-          output: cost.output || 0,
-          cacheRead: cost.cache_read || 0,
-          cacheWrite: cost.cache_write || 0,
-        },
-        modalities: info?.modalities ?? null,
-        type: info?.type ?? null,
-        ctx: info?.limit?.context ?? info?.limit_context ?? null,
-        maxout: info?.limit?.output ?? info?.limit_output ?? null,
-        // 发布时间与生命周期标记（对比卡展示）：models.dev 的 release_date 是
-        // YYYY-MM-DD；status: 'deprecated' 是上游已弃用条目（如 deepseek-v4-flash
-        // 是 v4.1-flash 的弃用别名，其 release_date/description 系 1017 快照拷贝）
-        released: info?.release_date ?? null,
-        status: info?.status ?? null,
-      };
+      const entry = extractUniverseEntry(cls, info, { allowZeroCost: false });
+      if (entry) found[mid] = entry;
+    }
+    for (const planProv of cfg.planModelsdev ?? []) {
+      const models = apiJson?.[planProv]?.models ?? {};
+      for (const [mid, info] of Object.entries(models)) {
+        if (mid in found) continue; // 主源已收录：保留按量价格与元数据，不被套餐 0/0 覆盖
+        const cls = classifyModel(mid, { [fam]: cfg });
+        if (!cls || cls.family !== fam) continue;
+        const entry = extractUniverseEntry(cls, info, { allowZeroCost: true });
+        if (entry) found[mid] = entry;
+      }
     }
     out[fam] = found;
   }
@@ -158,6 +202,7 @@ export function buildUniverse(apiJson, families = FAMILIES) {
 
 /** 新价格 ≤ 旧价 × threshold 视为可自动替换（输入输出任一超限即否；免费→收费也否）。 */
 export function priceOk(oldInfo, newInfo, threshold = DEFAULT_THRESHOLD) {
+  if (!oldInfo?.cost || !newInfo?.cost) return false;
   for (const k of ['input', 'output']) {
     const o = oldInfo.cost[k];
     const n = newInfo.cost[k];
@@ -179,7 +224,7 @@ export function priceOk(oldInfo, newInfo, threshold = DEFAULT_THRESHOLD) {
  * 不会致盲升级发现——空 state + 非空 deployed 也产出 replace/parallel（首跑）。
  * retired 名单中的模型不作为升级候选/新模型（models.dev 目录滞后条目）。
  */
-export function planChanges(universe, state, { threshold = DEFAULT_THRESHOLD, deployed = [] } = {}) {
+export function planChanges(universe, state, { threshold = DEFAULT_THRESHOLD, deployed = [], families = FAMILIES } = {}) {
   const actions = [];
   const firstRun = !state?.models || Object.keys(state.models).length === 0;
   const retiredKnown = new Set(state?.retired ?? []);
@@ -188,7 +233,7 @@ export function planChanges(universe, state, { threshold = DEFAULT_THRESHOLD, de
   // 目录 deployed 条目分类；同 family 同 tier 多版本取最高者为升级基准 old
   const groups = new Map(); // `family|tier` → { id, cls }
   for (const id of new Set(deployed)) {
-    const cls = classifyModel(id);
+    const cls = classifyModel(id, families);
     if (!cls) continue;
     const key = `${cls.family}|${cls.tier}`;
     const cur = groups.get(key);
@@ -213,8 +258,10 @@ export function planChanges(universe, state, { threshold = DEFAULT_THRESHOLD, de
     // 旧价格：上游目录优先，state 快照兜底；两处都无 → 无法比价 → parallel
     const oldInfo = universe[cls.family]?.[old] ?? snap[cls.family]?.[old] ?? null;
     let action;
-    if (!oldInfo) {
+    if (!oldInfo || !oldInfo.cost) {
       action = { type: 'parallel', reason: '旧模型价格未知，无法比价' };
+    } else if (!info.cost) {
+      action = { type: 'parallel', reason: '新模型暂无按量定价（套餐模型），请人工确认' };
     } else if (priceOk(oldInfo, info, threshold)) {
       action = { type: 'replace' };
     } else {
@@ -230,8 +277,8 @@ export function planChanges(universe, state, { threshold = DEFAULT_THRESHOLD, de
   const deployedTiers = new Set(groups.keys());
   const deployedSet = new Set(deployed);
   for (const id of deployedSet) {
-    if (classifyModel(id)) continue;
-    const eg = evergreenTier(id);
+    if (classifyModel(id, families)) continue;
+    const eg = evergreenTier(id, families);
     if (eg) deployedTiers.add(`${eg.family}|${eg.tier}`);
   }
   for (const [fam, models] of Object.entries(universe)) {
@@ -250,78 +297,26 @@ export function planChanges(universe, state, { threshold = DEFAULT_THRESHOLD, de
 }
 
 /**
- * 退役检测。
- *  - providers 中 type:openai/glm 的条目按各自官方端点检测：
- *    openai 兼容（deepseek 等）：GET {base}/../models 官方列表权威
- *    glm：对目录中已部署 glm 模型发 1-token 探测，响应 model 字段漂移即退役
- *  - gpt/codex：跳过（原生 OAuth 豁免）
+ * 退役检测（驱动分发）：每个 provider 按 driver（缺省回退 type）的 discovery 能力探测，
+ * 语义在 src/providers 各驱动的 discovery.js ——
+ *    deepseek：官方 /models 列表为权威（目录全部模型 id 全量比对）
+ *    glm：1-token 探测响应 model 字段漂移（官方列表不可靠）
+ *    gpt/codex、claude：驱动豁免（retireStrategy 'none'，不探测）
+ *    openai/dashscope 等无 discovery 能力：跳过
  * 返回 [{family, model, providerId, evidence}]
  */
-export async function detectRetired({ providers, universe, fetchImpl = fetch, events, retiredKnown = [] }) {
+export async function detectRetired({ providers = [], universe, fetchImpl = fetch, events, retiredKnown = [], families } = {}) {
+  const activeFamilies = families ?? await loadDiscoveryFamilies();
   const retired = [];
   const skip = new Set(retiredKnown); // 已确认退役名单 —— 不再探测，防目录滞后重复报告
-  // ── deepseek：官方 /models 列表为权威 ──
   for (const provider of providers) {
-    if (provider.type !== 'openai') continue;
-    const fams = Object.keys(universe).filter((f) => FAMILIES[f].modelsdev === 'deepseek');
-    if (fams.length === 0) continue;
-    // 官方 /models 列表为权威：目录全部模型 id 都比对，不按 classifyModel 过滤——
-    // 官方稳定名（deepseek-flash）无版本号解析为 null，按 id 过滤会漏掉主力模型
-    const deployed = provider.models.map((m) => m);
-    if (deployed.length === 0) continue;
-    const apiKey = resolveRef(provider.apiKeyRef);
-    if (!apiKey) continue;
-    const modelsUrl = provider.baseUrl.replace(/\/chat\/completions$/, '/models');
-    let liveIds;
-    try {
-      const resp = await fetchImpl(modelsUrl, { headers: { authorization: `Bearer ${apiKey}` } });
-      if (!resp.ok) continue;
-      const json = await resp.json();
-      liveIds = new Set((json.data ?? []).map((m) => m.id));
-    } catch {
-      continue; // 探测失败不影响其他检测
-    }
-    for (const m of deployed) {
-      if (skip.has(m) || skip.has(`deepseek/${m}`)) continue;
-      if (!liveIds.has(m)) {
-        retired.push({ family: 'deepseek', model: m, providerId: provider.id, evidence: `absent from official /models (${modelsUrl})` });
-      }
-    }
-  }
-
-  // ── glm：1-token 探测响应 model 字段漂移（官方列表不可靠）──
-  for (const provider of providers) {
-    if (provider.type !== 'glm') continue;
-    const glmModels = provider.models.filter((m) => {
-      const cls = classifyModel(m);
-      return cls && cls.family === 'glm';
-    });
-    if (glmModels.length === 0) continue;
-    const apiKey = resolveRef(provider.apiKeyRef);
-    if (!apiKey) continue;
-    for (const mid of glmModels) {
-      if (skip.has(mid) || skip.has(`glm/${mid}`)) continue;
-      try {
-        const resp = await fetchImpl(provider.baseUrl, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-          body: JSON.stringify({ model: mid, messages: [{ role: 'user', content: 'hi' }], max_tokens: 1, stream: false }),
-        });
-        if (resp.status === 400 || resp.status === 404 || resp.status === 410 || resp.status === 503) {
-          retired.push({ family: 'glm', model: mid, providerId: provider.id, evidence: `probe HTTP ${resp.status}` });
-          continue;
-        }
-        if (!resp.ok) continue; // 其他状态（429/5xx）不算退役证据
-        const json = await resp.json().catch(() => null);
-        const served = json?.model ?? mid;
-        if (served !== mid) {
-          retired.push({ family: 'glm', model: mid, providerId: provider.id, evidence: `silently remapped to ${served}` });
-          events?.record('model_guard_retired', { family: 'glm', model: mid, served });
-        }
-      } catch {
-        continue;
-      }
-    }
+    const driver = provider.driver ?? provider.type;
+    const manifest = getManifest(driver);
+    if (!manifest || !manifest.capabilities?.discovery) continue;
+    const disc = await loadDiscoveryDriver(driver);
+    if (!disc) continue;
+    const found = await disc.detectRetired({ provider, universe, fetchImpl, resolveRef, events, skip, classifyModel: (id) => classifyModel(id, activeFamilies) });
+    for (const item of found) retired.push(item);
   }
   return retired;
 }
@@ -357,19 +352,17 @@ export async function applyToConfig({ actions, retired, providers, configPath })
   for (const action of actions) {
     if (action.type !== 'replace') continue;
     for (const p of cfg.providers ?? []) {
+      if (!Array.isArray(p.models)) continue;
       p.models = p.models.map((m) => {
         if (m === action.old) return action.new; // string 条目
         if (m?.id === action.old) return { ...m, id: action.new }; // 结构化条目：换 id 保留其余字段
         return m;
       });
     }
-    // claude 监控节（展示位列表，string 形态）：同语义换 id
-    if (action.family === 'claude' && Array.isArray(cfg.claude?.models)) {
-      cfg.claude.models = cfg.claude.models.map((m) => (m === action.old ? action.new : m));
-    }
   }
   for (const r of retired) {
     for (const p of cfg.providers ?? []) {
+      if (!Array.isArray(p.models)) continue;
       p.models = p.models.filter((m) => m !== r.model && m?.id !== r.model);
     }
   }
@@ -536,20 +529,21 @@ export class ModelGuard {
   }
 
   async inspect() {
+    const families = await loadDiscoveryFamilies();
     const state = await this.loadState();
     if (!this.universe && state?.models) this.universe = state.models; // 启动恢复：上次巡检的目录
-    const universe = await this.discover();
+    const universe = await this.discover(families);
     if (this.discoveryOk === false) return { report:'模型目录暂时不可用，保留原待办与配置。', actions:[], retired:[], applied:[] };
     this.universe = universe;
     // Inbox 模式清空「已见过」基线：发现项由 Inbox 按 id 幂等去重（dismiss 后不再复活）
-    const seenReset = () => Object.fromEntries(Object.keys(FAMILIES).map((f) => [f, {}]));
-    let actions = planChanges(universe, this.inbox ? { ...state, models: seenReset() } : state, { threshold: this.cfg.threshold, deployed: this.deployedModels() });
+    const seenReset = () => Object.fromEntries(Object.keys(families).map((f) => [f, {}]));
+    let actions = planChanges(universe, this.inbox ? { ...state, models: seenReset() } : state, { threshold: this.cfg.threshold, deployed: this.deployedModels(), families });
     if (this.inbox) {
       state.retired = [...new Set([...(state.retired ?? []),...this.inbox.items.filter(i => i.status === 'removed').map(i => `${i.family}/${i.model}`)])];
-      actions = (this.providers ?? []).flatMap(p => planChanges(universe,{ ...state,models:seenReset() },{threshold:this.cfg.threshold,deployed:p.models.map(m => typeof m === 'string' ? m : m.id)}).map(a => ({...a,providerId:p.id})));
+      actions = (this.providers ?? []).flatMap(p => planChanges(universe,{ ...state,models:seenReset() },{threshold:this.cfg.threshold,deployed:p.models.map(m => typeof m === 'string' ? m : m.id),families}).map(a => ({...a,providerId:p.id})));
     }
     const retiredKnown = [...(state.retired ?? [])];
-    const retired = await detectRetired({ providers: this.providers, universe, fetchImpl: this.fetchFn, events: this.events, retiredKnown });
+    const retired = await detectRetired({ providers: this.providers, universe, fetchImpl: this.fetchFn, events: this.events, retiredKnown, families });
 
     if (this.inbox) {
       const candidates = [];
@@ -559,14 +553,19 @@ export class ModelGuard {
         for (const m of p.models ?? []) {
           const id = typeof m === 'string' ? m : m.id;
           if (!id || id === newId || m.monitor) continue;
-          const fam = classifyModel(id)?.family;
+          const fam = classifyModel(id, families)?.family;
           const info = fam ? universe[fam]?.[id] : null;
           if (info) return { ref: id, refinfo: info };
         }
         return {};
       };
       for (const a of actions) for (const p of this.providers ?? []) {
-        const familyMatch = p.type === 'codex' ? a.family === 'gpt' : p.type === 'glm' ? a.family === 'glm' : (p.models ?? []).some(m => (typeof m === 'string' ? m : m.id).startsWith(a.family + '-'));
+        // 归渠判定：驱动的 discovery 家族（codex→gpt、glm→glm、claude→claude）优先；
+        // 无 manifest / 无 discovery 能力的 provider 回退目录模型前缀匹配（旧行为）
+        const discoveryFamily = getManifest(p.driver ?? p.type)?.capabilities?.discovery?.family ?? null;
+        const familyMatch = discoveryFamily
+          ? a.family === discoveryFamily
+          : (p.models ?? []).some(m => (typeof m === 'string' ? m : m.id).startsWith(a.family + '-'));
         if (a.providerId !== p.id || !familyMatch || (a.old && !p.models.some(m => (typeof m === 'string' ? m : m.id) === a.old))) continue;
         const { ref, refinfo } = a.old ? {} : refFor(p, a.new ?? a.model);
         candidates.push({ kind:'upgrade',providerId:p.id,family:a.family,old:a.old ?? null,model:a.new ?? a.model,info:a.info,oldinfo:a.oldinfo ?? null,...(ref ? { ref, refinfo } : {}),reason:a.reason ?? (a.type === 'parallel' ? '价格涨幅需要评估' : a.old ? '发现同系列新版本' : '发现新系列') });
@@ -618,9 +617,10 @@ export class ModelGuard {
       // 在人工确认前不写入，避免 dry-run 结果污染生产 state
     }
 
-    // 首跑建基线（无动作时也持久化，否则每次首跑都重复报告）。
-    // 持久化失败不中断本轮报告（如目录不可写）：记错误事件，下轮重试
-    if (!state.models && Object.keys(universe).length > 0) {
+    // 首跑建基线（无动作时也持久化，否则每次首跑都重复报告）；Inbox 模式下每次巡检同步
+    // 刷新 state.models 快照（Inbox 不靠 state.models 去重，但重启后前 30s 审批校验靠
+    // loadState 恢复 catalogHas）。持久化失败不中断本轮报告：记错误事件，下轮重试
+    if ((!state.models || this.inbox) && Object.keys(universe).length > 0) {
       const next = { ...state, models: universe, updated: new Date(this.now()).toISOString() };
       try {
         await this.saveState(next);
@@ -652,8 +652,10 @@ export class ModelGuard {
     return { report, actions, retired, applied };
   }
 
-  /** 发现：models.dev API → universe（失败返回空 universe，本轮跳过）。 */
-  async discover() {
+  /** 发现：models.dev API → universe（失败返回空 universe，本轮跳过）。家族清单从
+   *  discovery 驱动加载（驱动化单源：familyDef 演进只改驱动，这里零分支）。 */
+  async discover(families = null) {
+    families ??= await loadDiscoveryFamilies();
     let apiJson;
     this.discoveryOk = true;
     try {
@@ -663,9 +665,9 @@ export class ModelGuard {
     } catch (e) {
       this.discoveryOk = false;
       this.events?.record('model_guard_error', { stage: 'discover', error: String(e?.message ?? e) });
-      return Object.fromEntries(Object.keys(FAMILIES).map((f) => [f, {}]));
+      return Object.fromEntries(Object.keys(families).map((f) => [f, {}]));
     }
-    return buildUniverse(apiJson);
+    return buildUniverse(apiJson, families);
   }
 }
 
@@ -683,7 +685,7 @@ export function buildReport({ universe, actions, retired = [], applied = [], dry
     } else if (a.type === 'parallel') {
       const why = a.reason ?? '涨幅超限';
       lines.push(`[新版待决定] ${a.family}: 新 ${a.new} ${why}，保留 ${a.old}; 如需启用请手动`);
-      lines.push(`       价格 in: ${a.oldinfo?.cost?.input ?? '?'} → ${a.info.cost.input}, out: ${a.oldinfo?.cost?.output ?? '?'} → ${a.info.cost.output}`);
+      lines.push(`       价格 in: ${a.oldinfo?.cost?.input ?? '?'} → ${a.info?.cost?.input ?? '?'}, out: ${a.oldinfo?.cost?.output ?? '?'} → ${a.info?.cost?.output ?? '?'}`);
     } else if (a.type === 'notify_new_family') {
       lines.push(`[发现新型号] ${a.family}: ${a.model} (全新系列,无旧模型可比,请人工评估)`);
     }

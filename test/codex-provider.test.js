@@ -32,6 +32,12 @@ function sseResponse(text) {
   return new Response(text, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
 }
 
+function sseError(type = 'invalid_request_error', message = 'format rejected', event = 'error') {
+  const error = { type, message };
+  const data = event === 'response.failed' ? { type: event, response: { status: 'failed', error } } : { type: event, error };
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
 /** 按域名路由的 mock fetch：auth.openai.com → token 响应；chatgpt.com → handler。 */
 function routingFetch(upstreamHandler, tokenResponseJson = FIXTURE_RESP) {
   return async (url, init) => {
@@ -93,6 +99,280 @@ describe('chatCompletions 入口（/v1/chat/completions 形态）', () => {
     assert.equal(chat.object, 'chat.completion');
     assert.equal(chat.choices[0].message.content, 'Answer!');
     assert.equal(chat.usage.prompt_tokens, 3);
+  });
+
+  test('json_schema 首次上行包含 text.format', async () => {
+    const bodies = [];
+    const fetchImpl = routingFetch(async (url, init) => {
+      bodies.push(JSON.parse(init.body));
+      return sseResponse(SSE_TEXT);
+    });
+    const { provider } = await makeProvider({ fetchImpl });
+    const schema = { type: 'object', properties: { answer: { type: 'string' } } };
+    const chat = await provider.chatCompletions({
+      model: 'gpt-6-luna', messages: [{ role: 'user', content: 'q' }],
+      response_format: { type: 'json_schema', json_schema: { name: 'answer', schema, strict: true } },
+    });
+    assert.equal(bodies.length, 1);
+    assert.deepStrictEqual(bodies[0].text, {
+      format: { type: 'json_schema', name: 'answer', schema, strict: true },
+    });
+    assert.equal(chat.choices[0].message.content, 'Hi');
+  });
+
+  test('format 遇到 400 只重试一次，移除 text、复用 signal，流式/非流式均可返回', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    const error = `Unsupported text.format\n${'x'.repeat(220)}`;
+    for (const stream of [false, true]) {
+      const requests = [];
+      const signal = new AbortController().signal;
+      const fetchImpl = routingFetch(async (url, init) => {
+        requests.push({ body: JSON.parse(init.body), signal: init.signal });
+        return requests.length === 1 ? new Response(error, { status: 400 }) : sseResponse(SSE_TEXT);
+      });
+      const { provider } = await makeProvider({ fetchImpl });
+      const result = await provider.chatCompletions({
+        model: 'gpt-6-luna', stream, messages: [{ role: 'user', content: 'q' }],
+        response_format: { type: 'json_schema', json_schema: { schema: { type: 'object' } } },
+      }, { signal });
+      assert.equal(requests.length, 2);
+      assert.equal(requests[0].body.text.format.type, 'json_schema');
+      assert.equal(Object.hasOwn(requests[1].body, 'text'), false);
+      const { text, ...withoutText } = requests[0].body;
+      assert.deepStrictEqual(requests[1].body, withoutText);
+      assert.equal(requests[0].signal, signal);
+      assert.equal(requests[1].signal, signal);
+      if (stream) {
+        const chunks = [];
+        for await (const chunk of result) chunks.push(chunk);
+        assert.equal(chunks.at(-1), 'data: [DONE]\n\n');
+      } else {
+        assert.equal(result.choices[0].message.content, 'Hi');
+      }
+    }
+    assert.equal(warn.mock.callCount(), 2);
+    for (const call of warn.mock.calls) {
+      assert.deepStrictEqual(call.arguments, [
+        `[codex] text.format rejected (400), retried without it: model=gpt-6-luna err=${error.slice(0, 200).replace(/[\r\n]/g, ' ')}`,
+      ]);
+    }
+  });
+
+  test('无 format 的 400 不重试，保留现有错误', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    let calls = 0;
+    const fetchImpl = routingFetch(async () => {
+      calls++;
+      return new Response('invalid input', { status: 400 });
+    });
+    const { provider } = await makeProvider({ fetchImpl });
+    await assert.rejects(provider.chatCompletions({ model: 'gpt-6-luna', messages: [] }), (err) => {
+      assert.ok(err instanceof CodexProviderError);
+      assert.equal(err.status, 400);
+      assert.equal(err.retryable, false);
+      assert.equal(err.message, 'codex upstream 400: invalid input');
+      return true;
+    });
+    assert.equal(calls, 1);
+    assert.equal(warn.mock.callCount(), 0);
+  });
+
+  test('format 的非 400 错误不触发兼容重试', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    for (const status of [403, 429, 500]) {
+      let calls = 0;
+      const fetchImpl = routingFetch(async () => {
+        calls++;
+        return new Response('upstream error', { status });
+      });
+      const { provider } = await makeProvider({ fetchImpl });
+      await assert.rejects(provider.chatCompletions({
+        model: 'gpt-6-luna', messages: [{ role: 'user', content: 'JSON please' }], response_format: { type: 'json_object' },
+      }), (err) => err instanceof CodexProviderError && err.status === status);
+      assert.equal(calls, 1);
+    }
+    assert.equal(warn.mock.callCount(), 0);
+  });
+
+  test('兼容重试仍失败时抛出第二次错误，不再重试', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    let calls = 0;
+    const fetchImpl = routingFetch(async () => {
+      calls++;
+      return new Response(calls === 1 ? 'format rejected' : 'still invalid', { status: 400 });
+    });
+    const { provider } = await makeProvider({ fetchImpl });
+    await assert.rejects(provider.chatCompletions({
+      model: 'gpt-6-luna', messages: [{ role: 'user', content: 'JSON please' }], response_format: { type: 'json_object' },
+    }), (err) => err instanceof CodexProviderError && err.status === 400
+      && err.message === 'codex upstream 400: still invalid' && !err.retryable);
+    assert.equal(calls, 2);
+    assert.equal(warn.mock.callCount(), 1);
+  });
+
+  test('非流式 SSE error / response.failed 抛 ProviderError，保留状态和重试语义', async () => {
+    for (const event of ['error', 'response.failed']) {
+      for (const type of ['invalid_request_error', 'server_error']) {
+        let calls = 0;
+        const message = 'bad input ' + 'x'.repeat(350);
+        const fetchImpl = routingFetch(async () => {
+          calls++;
+          return sseResponse(sseError(type, message, event));
+        });
+        const { provider } = await makeProvider({ fetchImpl });
+        await assert.rejects(provider.chatCompletions({
+          model: 'gpt-6-luna', messages: [],
+          ...(type === 'server_error' ? { response_format: { type: 'json_schema', json_schema: { schema: { type: 'object' } } } } : {}),
+        }), (err) => {
+          assert.ok(err instanceof CodexProviderError);
+          assert.equal(err.kind, 'upstream');
+          assert.equal(err.status, type === 'invalid_request_error' ? 400 : 502);
+          assert.equal(err.retryable, type !== 'invalid_request_error');
+          assert.equal(err.message, `codex upstream error: ${message.slice(0, 300)}`);
+          return true;
+        });
+        assert.equal(calls, 1);
+      }
+    }
+  });
+
+  test('format 的 SSE 400 类错误在输出前仅重试一次（流式/非流式）', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    for (const stream of [false, true]) {
+      for (const event of ['error', 'response.failed']) {
+        const requests = [];
+        const signal = new AbortController().signal;
+        const fetchImpl = routingFetch(async (url, init) => {
+          requests.push({ body: JSON.parse(init.body), signal: init.signal });
+          return sseResponse(requests.length === 1 ? sseError('invalid_request_error', 'format rejected', event) : SSE_TEXT);
+        });
+        const { provider } = await makeProvider({ fetchImpl });
+        const result = await provider.chatCompletions({
+          model: 'gpt-6-luna', stream, messages: [{ role: 'user', content: 'JSON please' }],
+          response_format: { type: 'json_object' },
+        }, { signal });
+        if (stream) {
+          const chunks = [];
+          for await (const chunk of result) chunks.push(chunk);
+          assert.equal(JSON.parse(chunks[0].slice(6)).choices[0].delta.content, 'Hi');
+          assert.equal(chunks.at(-1), 'data: [DONE]\n\n');
+          assert.ok(chunks.every((chunk) => !chunk.includes('upstream_error')));
+        } else {
+          assert.equal(result.choices[0].message.content, 'Hi');
+        }
+        assert.equal(requests.length, 2);
+        const { text, ...withoutText } = requests[0].body;
+        assert.equal(text.format.type, 'json_object');
+        assert.deepEqual(requests[1].body, withoutText);
+        assert.equal(requests[0].signal, signal);
+        assert.equal(requests[1].signal, signal);
+      }
+    }
+    assert.equal(warn.mock.callCount(), 4);
+    for (const call of warn.mock.calls) {
+      assert.deepEqual(call.arguments, [
+        '[codex] text.format rejected (400), retried without it: model=gpt-6-luna err=codex upstream error: format rejected',
+      ]);
+    }
+  });
+
+  test('SSE format 回退后仍报错：不再重试，流式发送错误 chunk', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    for (const stream of [false, true]) {
+      let calls = 0;
+      const fetchImpl = routingFetch(async () => {
+        calls++;
+        return sseResponse(sseError('invalid_request_error', calls === 1 ? 'format rejected' : 'still invalid'));
+      });
+      const { provider } = await makeProvider({ fetchImpl });
+      const result = provider.chatCompletions({
+        model: 'gpt-6-luna', stream, messages: [{ role: 'user', content: 'json' }],
+        response_format: { type: 'json_object' },
+      });
+      if (stream) {
+        const chunks = [];
+        for await (const chunk of await result) chunks.push(chunk);
+        assert.deepEqual(JSON.parse(chunks[0].slice(6)), {
+          error: { message: 'codex upstream error: still invalid', type: 'upstream_error' },
+        });
+        assert.equal(chunks.length, 2);
+        assert.equal(chunks[1], 'data: [DONE]\n\n');
+      } else {
+        await assert.rejects(result, (err) => err instanceof CodexProviderError && err.status === 400
+          && err.message === 'codex upstream error: still invalid' && !err.retryable);
+      }
+      assert.equal(calls, 2);
+    }
+    assert.equal(warn.mock.callCount(), 2);
+  });
+
+  test('HTTP 400 和 SSE 400 共用一次格式回退预算', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    for (const stream of [false, true]) {
+      const bodies = [];
+      const fetchImpl = routingFetch(async (url, init) => {
+        bodies.push(JSON.parse(init.body));
+        return bodies.length === 1 ? new Response('format rejected', { status: 400 })
+          : sseResponse(sseError('invalid_request_error', 'still invalid'));
+      });
+      const { provider } = await makeProvider({ fetchImpl });
+      const result = provider.chatCompletions({
+        model: 'gpt-6-luna', stream, messages: [{ role: 'user', content: 'json' }],
+        response_format: { type: 'json_object' },
+      });
+      if (stream) {
+        const chunks = [];
+        for await (const chunk of await result) chunks.push(chunk);
+        assert.equal(JSON.parse(chunks[0].slice(6)).error.type, 'upstream_error');
+        assert.equal(chunks.at(-1), 'data: [DONE]\n\n');
+      } else {
+        await assert.rejects(result, (err) => err instanceof CodexProviderError && err.status === 400);
+      }
+      assert.equal(bodies.length, 2);
+      assert.equal(Object.hasOwn(bodies[1], 'text'), false);
+    }
+    assert.equal(warn.mock.callCount(), 2);
+  });
+
+  test('流式 SSE 错误发送 error + DONE；输出后不重试；502 不重试', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    for (const afterOutput of [false, true]) {
+      for (const type of ['invalid_request_error', 'server_error']) {
+        let calls = 0;
+        let cancelled = false;
+        const fetchImpl = routingFetch(async () => {
+          calls++;
+          const encoder = new TextEncoder();
+          const frames = [
+            ...(afterOutput ? ['event: response.output_text.delta\ndata: {"delta":"partial"}\n\n'] : []),
+            sseError(type, 'upstream failed'),
+          ];
+          return new Response(new ReadableStream({
+            pull(controller) {
+              if (frames.length) controller.enqueue(encoder.encode(frames.shift()));
+              // 不关闭：错误事件应主动结束读取并取消流。
+            },
+            cancel() { cancelled = true; },
+          }));
+        });
+        const { provider } = await makeProvider({ fetchImpl });
+        const chunks = [];
+        const result = await provider.chatCompletions({
+          model: 'gpt-6-luna', stream: true, messages: [{ role: 'user', content: 'json' }],
+          ...(afterOutput || type === 'server_error' ? { response_format: { type: 'json_object' } } : {}),
+        });
+        for await (const chunk of result) chunks.push(chunk);
+        assert.equal(calls, 1);
+        assert.equal(cancelled, true);
+        if (afterOutput) assert.equal(JSON.parse(chunks[0].slice(6)).choices[0].delta.content, 'partial');
+        assert.deepEqual(JSON.parse(chunks.at(-2).slice(6)), {
+          error: { message: 'codex upstream error: upstream failed', type: 'upstream_error' },
+        });
+        assert.equal(chunks.at(-1), 'data: [DONE]\n\n');
+        assert.equal(chunks.length, afterOutput ? 3 : 2);
+      }
+    }
+    assert.equal(warn.mock.callCount(), 0);
   });
 
   test('originator 可配：透传到上游请求头（对齐 pi 原生指纹）', async () => {
@@ -225,6 +505,7 @@ describe('会话粘性头透传（前缀缓存命中依赖）', () => {
       },
     });
     assert.equal(captured['session-id'], 'sess-1');
+    assert.equal(captured.session_id, 'sess-1');
     assert.equal(captured['thread-id'], 'sess-1');
     assert.equal(captured['x-client-request-id'], 'sess-1');
     assert.equal(captured['x-codex-window-id'], 'sess-1:0');
@@ -237,6 +518,22 @@ describe('会话粘性头透传（前缀缓存命中依赖）', () => {
     assert.equal('cookie' in captured, false);
   });
 
+  test('仅带 prompt_cache_key 时自动补齐 session_id，且透传 x-codex-turn-state', async () => {
+    let captured;
+    const fetchImpl = routingFetch(async (url, init) => {
+      captured = init.headers;
+      return sseResponse(SSE_TEXT);
+    }, { ...FIXTURE_RESP, access_token: makeValidAccessJwt() });
+    const { provider } = await makeProvider({ fetchImpl });
+    await provider.responses(
+      { model: 'gpt-6-sol', input: 'x', stream: true, prompt_cache_key: 'cache-key-1' },
+      { sessionHeaders: { 'x-codex-turn-state': 'ts-abc' } },
+    );
+    assert.equal(captured.session_id, 'cache-key-1');
+    assert.equal(captured['session-id'], 'cache-key-1');
+    assert.equal(captured['x-codex-turn-state'], 'ts-abc');
+  });
+
   test('未传 sessionHeaders 时行为不变', async () => {
     let captured;
     const fetchImpl = routingFetch(async (url, init) => {
@@ -246,6 +543,7 @@ describe('会话粘性头透传（前缀缓存命中依赖）', () => {
     const { provider } = await makeProvider({ fetchImpl });
     await provider.responses({ model: 'gpt-6-sol', input: 'x', stream: true });
     assert.equal('session-id' in captured, false);
+    assert.equal('session_id' in captured, false);
     assert.match(captured.Authorization, /^Bearer /);
   });
 });

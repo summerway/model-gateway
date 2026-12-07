@@ -13,6 +13,7 @@
 //   POST /v1/images/generations    — GPT Image 生成（codex 订阅链；config.imageGeneration 声明）
 //   POST /v1/embeddings            — 文本向量（阿里百炼 DashScope；config.embeddings 声明）
 //   GET  /v1/models                — catalog listing (gateway key auth)
+//   GET  /v1/availability          — pre-task quota check (gateway key auth; MG65)
 //   GET  /                         — console page (src/dashboard/console.html, v0.5 起为默认页)
 //   GET  /console | /dashboard     — 301 → /
 //   GET  /usage | /keys | /inbox    — 301 → /#usage-summary | /#gateway-keys | /#gateway-suggestions
@@ -23,8 +24,7 @@
 //   GET  /internal/events          — fallback / activation event stream
 //   GET  /internal/providers       — codex provider health snapshot
 //   GET  /internal/activator       — 5h window activator arming/retry state
-//   POST /internal/activator/claude/claim  — 真 CLI 执行器领取到期 claude 激活回合
-//   POST /internal/activator/claude/result — 执行器回报激活结果（事件/退避/锚定入账）
+//   POST /internal/activator/:providerId/{claim,result} — 委托执行器领取回合或回报结果
 // Auth: Authorization: Bearer <gateway key> (or x-api-key header) on all /v1/*;
 //       /internal/* restricted to internal networks by default.
 
@@ -39,16 +39,41 @@ import { parseEmbeddingsRequest, embed } from './embeddings.js';
 import { CodexProviderError } from './providers/codex/index.js';
 import { SseUsageTap, extractUsage } from '../monitor/extract.js';
 import { buildChain, orderChainByQuota, recordQuotaTransitions, upstreamModel } from './chain.js';
+import { upstreamDispatcher } from './upstream-dispatcher.js';
 import { NOT_HANDLED, extractKey, readBody, sendJson, MODEL_BODY_LIMIT_SOFT, countDataUrlImages } from '../http.js';
 import { servePage } from '../dashboard/serve.js';
 import { createOpsRoutes } from '../ops/internal-routes.js';
+import { buildAvailability } from '../ops/availability.js';
 import { createMonitorRoutes } from '../monitor/internal-routes.js';
 import { createAdminRoutes } from '../admin/routes.js';
+import { getManifest, loadTransportDriver } from '../providers/index.js';
 
 // 测试与外部调用方沿用 router 入口导入链工具
 export { buildChain, orderChainByQuota, recordQuotaTransitions };
 
 const HOP_BY_TIMEOUT = new Set(['ETIMEDOUT', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENOTFOUND', 'UND_ERROR']);
+const transportCap = (p) => getManifest(p?.driver ?? p?.type)?.capabilities?.transport || null;
+const isOAuthTransport = (p) => transportCap(p)?.auth === 'oauth';
+const supportsEndpoint = (p, endpoint) => Boolean(transportCap(p)?.endpoints?.includes(endpoint));
+
+/** 客户端显式要求禁止跨模型/跨家族 fallbackModelMap 降级（X-Gateway-No-Fallback: 1 | true）。 */
+export function isNoFallbackRequest(req) {
+  const raw = req?.headers?.['x-gateway-no-fallback'];
+  const values = Array.isArray(raw) ? raw : [raw];
+  return values.some((v) => {
+    if (typeof v !== 'string') return false;
+    const norm = v.trim().toLowerCase();
+    return norm === '1' || norm === 'true';
+  });
+}
+
+function gatewayResponseHeaders(providerId, servedModel, extra = null) {
+  return {
+    'x-gateway-provider': providerId,
+    'x-gateway-model': servedModel,
+    ...(extra ?? {}),
+  };
+}
 
 function isSseResponse(headers) {
   const ct = headers['content-type'] ?? '';
@@ -84,6 +109,10 @@ export function createRequestHandler(deps) {
   const { config, catalog, events } = deps;
   const auth = deps.auth ?? createAuth(config, { events });
   const fetchFn = deps.fetch ?? globalThis.fetch;
+  // 自定义 undici dispatcher（2026-11-25 RC1）：解除内置 300s headers/body 上限，
+  // 网关 AbortController 成为唯一超时源；符号不可用时回退全局 fetch（fail-open）。
+  const dispatcherUnavailable = (reason) => events.record('upstream_dispatcher_unavailable', { reason });
+  const getDispatcher = () => upstreamDispatcher({ onUnavailable: dispatcherUnavailable });
   const quotaStore = deps.quotaStore ?? { snapshot: () => ({}) };
   // provider 熔断器（issue #3）；未注入则全部行为退化为现状（单测兼容）
   const breaker = deps.circuitBreaker ?? null;
@@ -109,6 +138,7 @@ export function createRequestHandler(deps) {
   // /internal/usage 筛选器、?force 刷新 known 集；路由链构建（buildChain）永远
   // 只看 catalog.providers，claude 无 models、不可经代理端点寻址。
   const monitorProviders = deps.monitorProviders ?? [];
+  const dashscopeProvider = () => config.allProviders?.find(p => p.driver === 'dashscope' && p.enabled !== false);
   // 向量端点展示位（dashscope/阿里百炼）：与 claude 监控位同构的 display-only 伪
   // provider —— 仅进 /internal/dashboard 卡片与 /internal/usage 筛选器；不进
   // catalog.providers，路由链构建与 /v1/models 目录零改动（向量经 /v1/embeddings
@@ -117,9 +147,13 @@ export function createRequestHandler(deps) {
   const embeddingsProviders = () => {
     const em = config.embeddings;
     if (!em) return [];
+    const provider = dashscopeProvider();
+    const id = provider?.id ?? 'dashscope';
+    if (monitorProviders.some(p => p.id === id)) return [];
     const credOk = Boolean(resolveRef(em.apiKeyRef)) && Boolean(resolveRef(em.workspaceIdRef));
     return [{
-      id: 'dashscope',
+      id,
+      driver: 'dashscope',
       type: 'dashscope',
       monitor: true,
       // monitor 位但流量确实经网关（/v1/embeddings）：拓扑卡据此连 gateway 边
@@ -127,12 +161,13 @@ export function createRequestHandler(deps) {
       routable: true,
       // 名称/图标均为官方口径：官网导航简称「阿里云百炼」（全称「大模型服务平台百炼」），
       // 图标取百炼控制台 favicon（见 dashboard ICONS.bailian 注释）
-      displayName: '阿里云百炼',
-      badge: 'API按量收费',
-      desc: '文本向量 · POST /v1/embeddings',
+      displayName: provider?.displayName ?? '阿里云百炼',
+      badge: provider?.badge ?? 'API按量收费',
+      plan: provider?.plan,
+      desc: provider?.desc ?? '文本向量 · POST /v1/embeddings',
       healthy: credOk,
       statusReason: credOk ? null : 'apiKeyRef/workspaceIdRef 解析为空（env 未配置），向量请求将返回 500',
-      models: [...em.models],
+      models: [...(provider?.models ?? em.models)],
       modelDefs: {},
       // 维度信息移至模型行展示（用户要求）；供 modelRows 渲染「默认 N 维」
       defaultDimensions: em.defaultDimensions ?? 1024,
@@ -241,11 +276,13 @@ export function createRequestHandler(deps) {
   // 分层内部端点：ops（运维与看板）/ monitor（用量与密钥）；路径与响应结构不变
   const opsRoute = createOpsRoutes({
     deps, displayCatalog, events, quotaStore, registry, lastSuccess, breaker, pricing,
-    activatorStore, modelGuardStore, forecastStore,
+    activatorStore, modelGuardStore, forecastStore, observedQuota: deps.observedQuota ?? null,
+    observedModels: deps.observedModels ?? null,
   });
   const monitorRoute = createMonitorRoutes({
     config, catalog, displayCatalog, usageLog, pricing, keyStates, keyApps,
-    agentEndpoints: deps.agentEndpoints ?? null,
+    agentEndpoints: deps.agentEndpoints ?? null, observedQuota: deps.observedQuota ?? null,
+    cacheTtlMs: deps.monitorCacheTtlMs ?? 0, // 看板读缓存 TTL：server.js 注入 15s，缺省不缓存
   });
 
   function listModels() {
@@ -297,6 +334,7 @@ export function createRequestHandler(deps) {
         if (!gate.ok) return sendJson(res, gate.status, { error: gate.error });
         if (auth.mode === 'token') req.mgAuthorized = true;
         req.mgDevice = gate.device;
+        req.mgAuthRole = gate.authRole ?? null;
         if (gate.enroll) req.mgEnroll = true;
         if (await monitorRoute(req, res, url, path) !== NOT_HANDLED) return;
         if (await opsRoute(req, res, url, path) !== NOT_HANDLED) return;
@@ -306,6 +344,17 @@ export function createRequestHandler(deps) {
       if (path === '/v1/models' && req.method === 'GET') {
         if (!authorized(req)) return sendJson(res, 401, { error: 'unauthorized' });
         return sendJson(res, 200, listModels());
+      }
+
+      // 开工前额度预检（MG65）：纯只读聚合，不触发探测、不改路由。
+      if (path === '/v1/availability' && req.method === 'GET') {
+        if (!authorized(req)) return sendJson(res, 401, { error: 'unauthorized' });
+        const model = url.searchParams.get('model'), provider = url.searchParams.get('provider');
+        if (!model === !provider) return sendJson(res, 400, { error: 'exactly one of model or provider is required' });
+        const body = buildAvailability({ catalog: displayCatalog(), target: model ? { model } : { provider }, quotaSnap: quotaStore.snapshot?.() ?? {}, observedSnap: deps.observedQuota?.snapshot?.() ?? {}, probeIds: quotaStore.probeIds?.() ?? [], registrySnap: registry.snapshot(), circuitSnap: breaker?.snapshot?.() ?? {} });
+        if (!body) return sendJson(res, 404, { error: 'unknown model or provider' });
+        res.setHeader('cache-control', 'no-store');
+        return sendJson(res, 200, body);
       }
 
       // ── Proxy endpoints ────────────────────────────────────────────────
@@ -457,7 +506,8 @@ export function createRequestHandler(deps) {
       events,
     });
 
-    const chain = orderChainByQuota(buildChain(catalog, model), quotaStore.snapshot(), { breaker });
+    const noFallback = isNoFallbackRequest(req);
+    const chain = orderChainByQuota(buildChain(catalog, model, { noFallback }), quotaStore.snapshot(), { breaker });
     if (chain.length === 0) {
       recordU(uctx, { ok: false, status: 503 });
       return sendJson(res, 503, { error: { message: `no provider for model "${model}"` } });
@@ -469,9 +519,12 @@ export function createRequestHandler(deps) {
     let outcome;
     try {
       outcome = await runFallbackChain(chainDedup, async (provider) => {
-        if (provider.type === 'codex') return attemptCodex(provider, openaiBody);
+        if (isOAuthTransport(provider)) return attemptCodex(provider, openaiBody, req.headers);
         const apiKey = requireApiKey(provider);
-        return fetchUpstream(provider, apiKey, injectUsageFlag({ ...openaiBody, model: upstreamModel(provider, model) }, provider));
+        const transport = await loadTransportDriver(provider.driver ?? provider.type);
+        const baseBody = { ...openaiBody, model: upstreamModel(provider, model) };
+        const reqBody = transport ? transport.prepareChatBody(baseBody, provider) : baseBody;
+        return fetchUpstream(provider, apiKey, reqBody);
       }, { model, onEvent: (e) => events.record(e.type, e) });
       feedBreaker(outcome.attempts);
     } catch (err) {
@@ -483,6 +536,8 @@ export function createRequestHandler(deps) {
 
     // codex 路径：result 可能是 chat JSON、responses JSON 或 SSE chunk generator
     if (result?.__codex) {
+      const servedModel = upstreamModel(outcome.provider, model);
+      const gwHeaders = gatewayResponseHeaders(result.providerId, servedModel, visionHeaders);
       if (result.stream) {
         const tap = new SseUsageTap();
         let streamOk = true;
@@ -494,7 +549,7 @@ export function createRequestHandler(deps) {
           }
         }();
         try {
-          await writeCodexStream(res, result.providerId, tapped, visionHeaders);
+          await writeCodexStream(res, result.providerId, tapped, gwHeaders);
           markSuccess(model, outcome.provider);
         } catch (e) {
           streamOk = false; pipeErr = e;
@@ -505,7 +560,7 @@ export function createRequestHandler(deps) {
           const closedAfterDone = !streamOk && tap.completed && isClientAbort(pipeErr, res);
           if (closedAfterDone && uctx) uctx.suppressAbortEvent = true;
           recordU(uctx, {
-            providerId: result.providerId, upstreamModel: upstreamModel(outcome.provider, model),
+            providerId: result.providerId, upstreamModel: servedModel,
             stream: true, status: streamOk || closedAfterDone ? 200 : null, ok: streamOk || closedAfterDone,
             clientAbort: !streamOk && !closedAfterDone && isClientAbort(pipeErr, res),
             usage: tap.usage, reported: tap.reported,
@@ -517,11 +572,11 @@ export function createRequestHandler(deps) {
       const outBody = result.chat ?? result.responses;
       const u = extractUsage((result.chat ?? result.responses)?.usage);
       recordU(uctx, {
-        providerId: result.providerId, upstreamModel: upstreamModel(outcome.provider, model),
+        providerId: result.providerId, upstreamModel: servedModel,
         stream: openaiBody.stream === true, status: 200, ok: true,
         usage: u, reported: u != null,
       });
-      return sendJson(res, 200, outBody, visionHeaders);
+      return sendJson(res, 200, outBody, gwHeaders);
     }
 
     return forwardUpstream(res, outcome, { model, uctx, visionHeaders });
@@ -541,20 +596,38 @@ export function createRequestHandler(deps) {
   }
 
   /** 链失败收口（handleProxy / 原生透传共用）：上游末次可重放响应优先，否则 502/原状态。 */
-  function sendChainFailure(res, err, model, uctx) {
+  /**
+   * 链失败收尾（2026-11-25 RC3 修订）：全部尝试均 rate_limited → 回 429 + Retry-After
+   * （各尝试解析值取最小；无解析线索用抖动默认），客户端（hindsight/pi/Claude Code）
+   * 的限流退避/defer 语义得以生效；其余情形维持 502/上游状态。503+429 混合收尾
+   * 仍回 502（非限流故障）。shape: 'anthropic' → /v1/messages 原生透传客户端的
+   * Anthropic 错误形态；默认 OpenAI 形态。
+   */
+  function sendChainFailure(res, err, model, uctx, { shape = 'openai' } = {}) {
     err.model = model;
-    recordU(uctx, { ok: false, status: err.exhausted ? 502 : err.status ?? 502, providerId: err.providerId ?? null });
-    if (err.finalResponse && !res.headersSent) {
-      res.writeHead(err.finalResponse.status, {
-        'content-type': err.finalResponse.contentType || 'application/json',
-      });
-      return res.end(err.finalResponse.body);
-    }
+    const attempts = Array.isArray(err.attempts) ? err.attempts : [];
+    const allRateLimited = attempts.length > 0 && attempts.every((a) => a.reason === 'rate_limited');
+    const status = allRateLimited ? 429 : err.exhausted ? 502 : err.status ?? 502;
+    recordU(uctx, { ok: false, status, providerId: err.providerId ?? null });
     if (!res.headersSent) {
+      if (allRateLimited) {
+        const { retryAfterSec, body } = rateLimitResponse(err, model, attempts, shape);
+        events.record('chain_rate_limited', {
+          model,
+          providers: attempts.map((a) => a.providerId),
+          retryAfterSec,
+          status: attempts.at(-1)?.status ?? 429,
+        });
+        res.writeHead(429, {
+          'content-type': 'application/json',
+          'retry-after': String(retryAfterSec),
+        });
+        return res.end(body);
+      }
       // Chain exhausted by retriable failures → 502 (gateway-level failure);
       // a non-retriable client error surfaces the upstream status verbatim.
-      const status = err.exhausted ? 502 : err.status ?? 502;
-      return sendJson(res, status, {
+      const finalStatus = err.exhausted ? 502 : err.status ?? 502;
+      return sendJson(res, finalStatus, {
         error: {
           message: `all providers failed for model "${model}": ${err.message}`,
           type: 'upstream_error',
@@ -594,7 +667,7 @@ export function createRequestHandler(deps) {
   /** /v1/messages 原生透传链：模型链中声明 anthropicBaseUrl 的 provider（链序不变）。 */
   function anthropicNativeChain(model) {
     if (!model || typeof model !== 'string') return [];
-    return buildChain(catalog, model).filter((p) => p.type !== 'codex' && p.anthropicBaseUrl);
+    return buildChain(catalog, model).filter((p) => supportsEndpoint(p, 'anthropic') && p.anthropicBaseUrl);
   }
 
   /** 原生透传上游头：同一 key 同时给 Bearer 与 x-api-key（兼容 AUTH_TOKEN/API_KEY 两种上游口径），
@@ -636,7 +709,8 @@ export function createRequestHandler(deps) {
       feedBreaker(outcome.attempts);
     } catch (err) {
       feedBreaker(err.attempts);
-      return sendChainFailure(res, err, model, uctx);
+      // /v1/messages 原生透传客户端（Claude Code 等）：错误体用 Anthropic 形态
+      return sendChainFailure(res, err, model, uctx, { shape: 'anthropic' });
     }
     return forwardUpstream(res, outcome, { model, uctx });
   }
@@ -664,6 +738,8 @@ export function createRequestHandler(deps) {
   async function forwardUpstream(res, outcome, { model, uctx, visionHeaders = null }) {
     const { result } = outcome;
     const upstreamRes = result.response;
+    const servedModel = upstreamModel(outcome.provider, model);
+    const gwHeaders = gatewayResponseHeaders(outcome.provider.id, servedModel, visionHeaders);
 
     // Non-streaming: forward the JSON body.
     if (!result.isSse) {
@@ -677,11 +753,11 @@ export function createRequestHandler(deps) {
       markSuccess(model, outcome.provider);
       const u = extractUsage(parsed?.usage);
       recordU(uctx, {
-        providerId: outcome.provider.id, upstreamModel: upstreamModel(outcome.provider, model),
+        providerId: outcome.provider.id, upstreamModel: servedModel,
         stream: false, status: upstreamRes.status, ok: upstreamRes.status < 400,
         usage: u, reported: u != null,
       });
-      return sendJson(res, upstreamRes.status, parsed, visionHeaders);
+      return sendJson(res, upstreamRes.status, parsed, gwHeaders);
     }
 
     // SSE: transparent pipe with fallback-safe headers.
@@ -690,8 +766,7 @@ export function createRequestHandler(deps) {
       'cache-control': 'no-cache',
       connection: 'keep-alive',
       'x-accel-buffering': 'no',
-      'x-gateway-provider': outcome.provider.id,
-      ...(visionHeaders ?? {}),
+      ...gwHeaders,
     };
     res.writeHead(upstreamRes.status, headers);
     const bodyStream = Readable.fromWeb(upstreamRes.body);
@@ -728,18 +803,11 @@ export function createRequestHandler(deps) {
     }
   }
 
-  /** openai 兼容上游流式请求注入 include_usage：末 chunk 才会带 usage（deepseek 等需要）。
-   *  仅 type:openai（glm 原生末 chunk 带 usage，不注入以免未知字段风险；codex 自成体系）。*/
-  function injectUsageFlag(body, provider) {
-    if (!body || provider.type !== 'openai' || body.stream !== true) return body;
-    return { ...body, stream_options: { ...(body.stream_options ?? {}), include_usage: true } };
-  }
-
   /**
    * codex provider 单次尝试：健康检查 + 按形态分派 chatCompletions/responses。
    * 返回 { __codex, chat?|responses?, stream?, chunks?, providerId } 或抛 UpstreamError。
    */
-  async function attemptCodex(provider, openaiBody) {
+  async function attemptCodex(provider, openaiBody, sessionHeaders) {
     const codex = registry.get(provider.id);
     if (!codex) {
       const err = new UpstreamError(`no codex runtime for provider ${provider.id}`, {
@@ -748,6 +816,7 @@ export function createRequestHandler(deps) {
       err.status = 500;
       throw err;
     }
+    await codex.syncFromDisk?.();
     if (!codex.healthy()) {
       throw new UpstreamError(
         `codex provider ${provider.id} unhealthy: ${codex.status().reason ?? 'unknown'}`,
@@ -756,7 +825,10 @@ export function createRequestHandler(deps) {
     }
     try {
       // fallbackModelMap 改写与 openai/glm 路径对齐（/v1/responses 路径不改，保持最小面）
-      const out = await codex.chatCompletions({ ...openaiBody, model: upstreamModel(provider, openaiBody.model) }, {});
+      const out = await codex.chatCompletions(
+        { ...openaiBody, model: upstreamModel(provider, openaiBody.model) },
+        { sessionHeaders },
+      );
       if (out && typeof out[Symbol.asyncIterator] === 'function') {
         return { __codex: true, stream: true, chunks: out, providerId: provider.id };
       }
@@ -780,8 +852,9 @@ export function createRequestHandler(deps) {
     if (!model || typeof model !== 'string') {
       return sendJson(res, 400, { error: { message: 'missing "model" in request body' } });
     }
+    const noFallback = isNoFallbackRequest(req);
     const chain = orderChainByQuota(
-      buildChain(catalog, model).filter((p) => p.type === 'codex' && p.models.includes(model)),
+      buildChain(catalog, model, { noFallback }).filter((p) => supportsEndpoint(p, 'responses') && p.models.includes(model)),
       quotaStore.snapshot(),
       { breaker },
     );
@@ -800,6 +873,7 @@ export function createRequestHandler(deps) {
           err.status = 500;
           throw err;
         }
+        await codex.syncFromDisk?.();
         if (!codex.healthy()) {
           throw new UpstreamError(
             `codex provider ${provider.id} unhealthy: ${codex.status().reason ?? 'unknown'}`,
@@ -813,30 +887,24 @@ export function createRequestHandler(deps) {
           }
           return { __codex: true, stream: Boolean(body.stream), upstream, providerId: provider.id };
         } catch (err) {
+          if (err instanceof UpstreamError) throw err;
           throw codexErrorToUpstream(err, provider.id);
         }
       }, { model, onEvent: (e) => events.record(e.type, e) });
       feedBreaker(outcome.attempts);
     } catch (err) {
+      // 统一走 sendChainFailure（2026-11-25）：与 chat 链同一套 429/Retry-After 语义，
+      // 避免重复失败处理块分叉（codex 429 同样能给客户端 defer 信号）。
       feedBreaker(err.attempts);
-      err.model = model;
-      recordU(uctx, { ok: false, status: err.exhausted ? 502 : err.status ?? 502, providerId: err.providerId ?? null });
-      if (!res.headersSent) {
-        const status = err.exhausted ? 502 : err.status ?? 502;
-        return sendJson(res, status, {
-          error: {
-            message: `all providers failed for model "${model}": ${err.message}`,
-            type: 'upstream_error',
-            attempts: err.attempts,
-            exhausted: err.exhausted === true,
-          },
-        });
-      }
-      res.destroy();
-      return;
+      return sendChainFailure(res, err, model, uctx);
     }
 
     const { result } = outcome;
+    const upstreamTurnState = result.upstream?.headers?.get?.('x-codex-turn-state');
+    const gwHeaders = {
+      ...gatewayResponseHeaders(result.providerId, model),
+      ...(upstreamTurnState ? { 'x-codex-turn-state': upstreamTurnState } : {}),
+    };
     // SSE: 逐行透传上游 responses 事件（旁挂 usage 扫描）
     if (result.stream) {
       res.writeHead(200, {
@@ -844,7 +912,7 @@ export function createRequestHandler(deps) {
         'cache-control': 'no-cache',
         connection: 'keep-alive',
         'x-accel-buffering': 'no',
-        'x-gateway-provider': result.providerId,
+        ...gwHeaders,
       });
       const tap = new SseUsageTap();
       let streamOk = true;
@@ -876,7 +944,7 @@ export function createRequestHandler(deps) {
       stream: false, status: 200, ok: true,
       usage: u, reported: u != null,
     });
-    return sendJson(res, 200, json);
+    return sendJson(res, 200, json, gwHeaders);
   }
 
   /**
@@ -910,6 +978,7 @@ export function createRequestHandler(deps) {
       recordU(uctx, { ok: false, status: 500, providerId: provider.id });
       return sendJson(res, 500, { error: { message: `no codex runtime for provider ${provider.id}` } });
     }
+    await codex.syncFromDisk?.();
     if (!codex.healthy()) {
       recordU(uctx, { ok: false, status: 503, providerId: provider.id });
       return sendJson(res, 503, { error: { message: `codex provider ${provider.id} unhealthy: ${codex.status().reason ?? 'unknown'}` } });
@@ -961,23 +1030,24 @@ export function createRequestHandler(deps) {
     }
     const parsed = parseEmbeddingsRequest(body, em);
     if (parsed.error) return sendJson(res, 400, { error: { message: parsed.error } });
+    const providerId = dashscopeProvider()?.id ?? 'dashscope';
     if (uctx) uctx.model = parsed.model;
     const apiKey = resolveRef(em.apiKeyRef);
     const workspaceId = resolveRef(em.workspaceIdRef);
     if (!apiKey || !workspaceId) {
-      recordU(uctx, { ok: false, status: 500, providerId: 'dashscope' });
+      recordU(uctx, { ok: false, status: 500, providerId });
       return sendJson(res, 500, { error: { message: 'embeddings credentials missing (apiKeyRef/workspaceIdRef resolved empty)' } });
     }
     try {
       const { response, via } = await embed({ fetchFn, cfg: em, apiKey, workspaceId, req: parsed, timeoutMs: timeouts.requestMs });
-      if (via !== 'native') events.record('embeddings_degraded', { providerId: 'dashscope', model: parsed.model, via });
+      if (via !== 'native') events.record('embeddings_degraded', { providerId, model: parsed.model, via });
       const u = extractUsage(response.usage);
-      recordU(uctx, { providerId: 'dashscope', upstreamModel: parsed.model, stream: false, status: 200, ok: true, usage: u, reported: u != null });
+      recordU(uctx, { providerId, upstreamModel: parsed.model, stream: false, status: 200, ok: true, usage: u, reported: u != null });
       return sendJson(res, 200, response);
     } catch (err) {
-      events.record('embeddings_error', { providerId: 'dashscope', model: parsed.model, message: String(err?.message ?? err) });
+      events.record('embeddings_error', { providerId, model: parsed.model, message: String(err?.message ?? err) });
       const status = err?.status ?? 502;
-      recordU(uctx, { ok: false, status, providerId: 'dashscope' });
+      recordU(uctx, { ok: false, status, providerId });
       return sendJson(res, status, { error: { message: `embeddings failed: ${err?.message ?? err}`, type: 'upstream_error' } });
     }
   }
@@ -996,6 +1066,7 @@ export function createRequestHandler(deps) {
     timer.unref?.();
     const clearTimer = () => clearTimeout(timer);
     let response;
+    const dispatcher = getDispatcher();
     try {
       response = await fetchFn(url, {
         method: 'POST',
@@ -1006,19 +1077,30 @@ export function createRequestHandler(deps) {
         },
         body: JSON.stringify(openaiBody),
         signal: controller.signal,
+        // 仅在拿到自定义 dispatcher 时传入（null → undici 默认；注入 mock 忽略此 key）
+        ...(dispatcher ? { dispatcher } : {}),
       });
     } catch (e) {
       const aborted = e?.name === 'AbortError' || e?.cause?.name === 'AbortError';
+      // undici 传输错误归位（2026-11-25 RC2 修订）：不再依赖 classifyFailure 的
+      // name/code 白名单——本 catch 只包传输调用，非 abort 一律显式 kind='network'
+      //（UND_ERR_SOCKET、connect 超时等均正确喂熔断）；undici 自身的 headers/body
+      // 超时（dispatcher 生效后理论不可达，保留防御位）归 kind='timeout'。
+      // 注意：undici 错误 name 是 'HeadersTimeoutError'/'BodyTimeoutError'，
+      // code 才是 'UND_ERR_HEADERS_TIMEOUT'/'UND_ERR_BODY_TIMEOUT'。
+      const cause = e?.cause;
+      const undiciTimeout = cause?.code === 'UND_ERR_HEADERS_TIMEOUT' || cause?.code === 'UND_ERR_BODY_TIMEOUT'
+        || cause?.name === 'HeadersTimeoutError' || cause?.name === 'BodyTimeoutError';
+      const kind = aborted || undiciTimeout ? 'timeout' : 'network';
       const err = new UpstreamError(
         aborted
           ? `timeout after ${timeoutMs}ms (provider ${provider.id})`
           : `network error: ${e?.message ?? e} (provider ${provider.id})`,
-        { providerId: provider.id, ...(aborted ? { kind: 'timeout' } : {}), cause: e },
+        { providerId: provider.id, kind, cause: e },
       );
       // undici: TypeError with cause.code；abort 时顶层是 DOMException(AbortError)，
-      // legacy code=20（truthy）会阻断归类——abort 必须先判，kind='timeout' 让
-      // classifyFailure 直接短路：retriable 切链、不喂熔断（e2e 验收4，
-      // 2026-10-26 修订）。非 abort 才取真实 errno（network 口径）。
+      // legacy code=20（truthy）会阻断归类——abort 必须先判，kind 已在构造时指定；
+      // 非 abort 保留真实 errno（日志/调试口径）。
       if (!aborted) err.code = e?.code ?? e?.cause?.code ?? undefined;
       throw err;
     } finally {
@@ -1042,7 +1124,10 @@ export function createRequestHandler(deps) {
           `upstream ${provider.id} HTTP ${response.status}: ${errText}`,
           { providerId: provider.id, status: response.status },
         );
-        err.retryResponse = { status: response.status, body: errText };
+        // retryAfterMs（2026-11-25 RC3）：上游 Retry-After 头 → GLM 1308 体重置时刻；
+        // 链收尾时取各尝试最小值作为客户端 Retry-After。原始毫秒值在此保留，
+        // 越界（过去/超上限）在 sendChainFailure 回落默认。
+        err.retryResponse = { status: response.status, body: errText, retryAfterMs: parseRetryAfterMs(response.headers, errText) };
         throw err;
       }
       // Non-retriable: let the chain surface the upstream status verbatim.
@@ -1055,6 +1140,84 @@ export function createRequestHandler(deps) {
 
     return { response, isSse, providerId: provider.id, clearTimer, isTimedOut: () => timedOut };
   }
+}
+
+/** Retry-After 上限（4h）：超过视为异常解析，回落默认值。 */
+const RETRY_AFTER_MAX_MS = 4 * 3600 * 1000;
+/** 无解析结果时的默认 Retry-After（秒），20–40 均匀抖动防并发同秒惊群。 */
+function defaultRetryAfterSec() {
+  return Math.floor(20 + Math.random() * 21);
+}
+
+/**
+ * 解析上游 429 的重试提示（毫秒）：
+ * 1. Retry-After 头（秒数或 HTTP-date）；
+ * 2. GLM 1308 体重置时刻 “YYYY-MM-DD HH:MM:SS”（北京时间 +08:00，中英文消息均可）。
+ * 无解析线索返回 null。返回原始毫秒（可为负/超大），越界回落由调用方处理。
+ */
+export function parseRetryAfterMs(headers, bodyText) {
+  const ra = headers?.get?.('retry-after');
+  if (ra) {
+    const sec = Number(ra);
+    if (Number.isFinite(sec) && sec >= 0) return sec * 1000;
+    const dateMs = Date.parse(ra);
+    if (!Number.isNaN(dateMs)) return dateMs - Date.now();
+  }
+  // 仅在限流语境下解析时间戳，避免无关错误文本中的日期误命中
+  if (typeof bodyText === 'string' && /1308|重置|reset/i.test(bodyText)) {
+    const m = /(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})/.exec(bodyText);
+    if (m) {
+      const dateMs = Date.parse(`${m[1]}+08:00`);
+      if (!Number.isNaN(dateMs)) return dateMs - Date.now();
+    }
+  }
+  return null;
+}
+
+/**
+ * 链收尾于限流时的 429 信封体与 Retry-After（2026-11-25 RC3）。
+ * 不透传上游原体（2048 截断后可能不可解析，CDN/WAF 还可能给 HTML）：
+ * 按客户端协议形态合成信封，message 内嵌上游原文（客户端重置文本解析仍可命中）。
+ */
+function rateLimitResponse(err, model, attempts, shape) {
+  // 每次尝试各自的「最早可重试时刻」：解析值越界（≤0 重置已过/时钟偏差、>上限异常解析）
+  // 或无提示（1302 并发/1305 过载等瞬时限流）→ 视为「短时可重试」，取抖动默认值。
+  // 链的可重试时刻 = 各尝试取最小（2026-11-26 修订：原实现把无提示尝试直接剔除，
+  // 智谱1 1308 额度耗尽 + 智谱2 1302 瞬时限流时回了智谱1 的 2.3h 重置时刻，
+  // 客户端（hindsight/pi）整任务 defer 到智谱1 重置——表现为「没有 fallback 到智谱2」）。
+  const defaultSec = defaultRetryAfterSec();
+  const effectiveSec = attempts.map((a) => {
+    const ms = a.retryAfterMs;
+    const valid = Number.isFinite(ms) && ms > 0 && ms <= RETRY_AFTER_MAX_MS;
+    return valid ? Math.ceil(ms / 1000) : defaultSec;
+  });
+  const winnerIdx = effectiveSec.length
+    ? effectiveSec.indexOf(Math.min(...effectiveSec))
+    : -1;
+  const retryAfterSec = winnerIdx >= 0 ? effectiveSec[winnerIdx] : defaultSec;
+
+  // 信封体引用「最小 Retry-After 对应的那次尝试」的上游原文与错误码（头部与体
+  // 不自相矛盾——否则客户端会从体内解析出更晚的重置时刻）；无尝试时退回 err 本身。
+  const winner = winnerIdx >= 0 ? attempts[winnerIdx] : attempts.at(-1);
+  const upstreamText = String(winner?.upstreamText ?? err.retryResponse?.body ?? err.message ?? '').slice(0, 512);
+  let upstreamCode = null;
+  try {
+    const parsedBody = JSON.parse(winner?.upstreamText ?? err.retryResponse?.body ?? '');
+    upstreamCode = parsedBody?.error?.code ?? parsedBody?.code ?? null;
+  } catch {}
+  const message = `model "${model}" rate limited on all providers; retry after ${retryAfterSec}s — upstream: ${upstreamText}`;
+  const gateway = {
+    model,
+    exhausted: err.exhausted === true,
+    attempts: attempts.map((a) => ({
+      providerId: a.providerId, reason: a.reason, status: a.status,
+      durationMs: a.durationMs, retryAfterMs: a.retryAfterMs ?? null,
+    })),
+  };
+  const body = shape === 'anthropic'
+    ? { type: 'error', error: { type: 'rate_limit_error', message }, gateway }
+    : { error: { type: 'rate_limit_error', code: upstreamCode, message }, gateway };
+  return { retryAfterSec, body: JSON.stringify(body) };
 }
 
 /** codex CodexProviderError → UpstreamError（retriable 语义：auth/429/5xx → 切链上下一个，不终止链）*/

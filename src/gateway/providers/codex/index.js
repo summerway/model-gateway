@@ -57,6 +57,12 @@ export function createCodexProvider({
       return tokenManager.isHealthy();
     },
 
+    syncFromDisk: (opts) => tokenManager.syncFromDisk(opts),
+
+    get generation() {
+      return tokenManager.generation;
+    },
+
     status() {
       return { id: PROVIDER_ID, ...tokenManager.getStatus() };
     },
@@ -72,9 +78,13 @@ export function createCodexProvider({
         const upstream = await client.send(body, { signal, stream: true, sessionHeaders });
         if (!upstream.ok) return upstream;
         const resp = await aggregateSseToResponse(upstream);
+        const turnState = upstream.headers?.get?.('x-codex-turn-state');
         return new Response(JSON.stringify(resp), {
           status: resp.status === 'failed' ? 502 : 200,
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(turnState ? { 'x-codex-turn-state': turnState } : {}),
+          },
         });
       });
     },
@@ -94,21 +104,39 @@ export function createCodexProvider({
      * /v1/chat/completions 形态：转换 → codex responses → 转换回 chat 形态。
      * 流式请求返回 async generator（产出 chat chunk 字符串）。
      */
-    async chatCompletions(body, { signal, thinkingLevelMap } = {}) {
+    async chatCompletions(body, { signal, thinkingLevelMap, sessionHeaders } = {}) {
       return runWithClient(async (client) => {
         const responsesBody = chatToResponses(body, { thinkingLevelMap });
         // ChatGPT codex backend 只接受流式（"Stream must be set to true"）：
         // 非流式请求也转 SSE 上行，本地聚合回 chat 形态。
         responsesBody.stream = true;
-        const upstream = await client.send(responsesBody, { signal, stream: true });
-        if (!upstream.ok) {
-          throw await upstreamError(upstream);
-        }
+        const canRetryFormat = (error) => responsesBody.text?.format && error.status === 400;
+        const retryWithoutFormat = async (error) => {
+          console.warn(`[codex] text.format rejected (400), retried without it: model=${body.model} err=${error.slice(0, 200).replace(/[\r\n]/g, ' ')}`);
+          delete responsesBody.text;
+          return send();
+        };
+        const send = async () => {
+          const upstream = await client.send(responsesBody, { signal, stream: true, sessionHeaders });
+          if (canRetryFormat(upstream)) {
+            return retryWithoutFormat(await upstream.text().catch(() => ''));
+          }
+          if (!upstream.ok) throw await upstreamError(upstream);
+          return upstream;
+        };
+        let upstream = await send();
         if (body.stream) {
-          return streamAsChatChunks(upstream, body.model);
+          return streamAsChatChunks(upstream, body.model, canRetryFormat, retryWithoutFormat);
         }
         // 非流式：聚合 SSE 成完整 chat 响应
-        return aggregateSseToChat(upstream, body.model);
+        for (;;) {
+          const result = await aggregateSseToChat(upstream, body.model);
+          if (!result.error) return result;
+          if (!canRetryFormat(result.error)) {
+            throw new CodexProviderError(result.error.message, result.error);
+          }
+          upstream = await retryWithoutFormat(result.error.message);
+        }
       });
     },
   };
@@ -145,21 +173,38 @@ export function createCodexProvider({
   }
 
   /** 上游 responses SSE → chat chunks generator（字符串，含 data: 前缀与 [DONE]）。 */
-  async function* streamAsChatChunks(upstream, model) {
-    const converter = createSseConverter({ model });
-    const reader = upstream.body.getReader();
-    const decoder = new TextDecoder();
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        for (const chunk of converter.feed(decoder.decode(value, { stream: true }))) {
-          yield chunk;
+  async function* streamAsChatChunks(upstream, model, canRetryFormat, retryWithoutFormat) {
+    let emitted = false;
+    for (;;) {
+      const converter = createSseConverter({ model });
+      const reader = upstream.body.getReader();
+      const decoder = new TextDecoder();
+      let pendingChunks;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunks = converter.feed(decoder.decode(value, { stream: true }));
+          if (converter.error) {
+            pendingChunks = chunks;
+            break;
+          }
+          for (const chunk of chunks) {
+            emitted = true;
+            yield chunk;
+          }
         }
+      } finally {
+        try { await reader.cancel(); } catch {}
+        reader.releaseLock();
       }
-    } finally {
-      try { reader.releaseLock(); } catch {}
-      try { await reader.cancel(); } catch {}
+      if (!converter.error) return;
+      if (!emitted && canRetryFormat(converter.error)) {
+        upstream = await retryWithoutFormat(converter.error.message);
+        continue;
+      }
+      yield* pendingChunks;
+      return;
     }
   }
 

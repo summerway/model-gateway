@@ -1,8 +1,12 @@
 // dashscope-quota.test.js — 阿里云百炼展示位余额探测（BSS QueryAccountBalance）：
-// 签名 URL 结构、响应/错误映射、QuotaProbe embeddings 合成条目与快照。
+// 签名 URL 结构、响应/错误映射、QuotaProbe DashScope 渠道与快照。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
+import http from 'node:http';
+import { validateConfig } from '../src/config.js';
+import { createRequestHandler } from '../src/gateway/router.js';
+import { UsageLog } from '../src/monitor/store.js';
 import { signedBalanceUrl, probeAliyunBalance, BSS_API_BASE } from '../src/ops/aliyun-bss.js';
 import { QuotaProbe } from '../src/ops/jobs/quota-probe.js';
 import { EventLog } from '../src/events.js';
@@ -105,29 +109,92 @@ test('probeAliyunBalance: 网络错误 / 非 JSON / Success:false / 缺凭据', 
   assert.equal((await probeAliyunBalance({ accessKeyId: null, accessKeySecret: null })).ok, false);
 });
 
-// ── QuotaProbe embeddings 合成条目 ──
+const DASHSCOPE = { id: 'bailian', driver: 'dashscope' };
+const BSS_REFS = { balanceAccessKeyIdRef: 'env:BSS_AK_ID', balanceAccessKeySecretRef: 'env:BSS_AK_SEC' };
 
-test('QuotaProbe: embeddings 余额 ref 配齐 → dashscope 条目 + aliyun 快照', async () => {
+test('DashScope custom ID links dashboard, embeddings usage and failure events', async t => {
+  const keyName = 'MG74A_BAILIAN_KEY';
+  const workspaceName = 'MG74A_BAILIAN_WORKSPACE';
+  const gatewayKeyName = 'MG74A_BAILIAN_GATEWAY';
+  process.env[keyName] = 'test-key';
+  process.env[workspaceName] = 'test-workspace';
+  process.env[gatewayKeyName] = 'test-gateway';
+  t.after(() => {
+    delete process.env[keyName];
+    delete process.env[workspaceName];
+    delete process.env[gatewayKeyName];
+  });
+  const config = validateConfig({ gateway: { keys: [`env:${gatewayKeyName}`] }, providers: [{
+    ...DASHSCOPE, apiKeyRef: `env:${keyName}`, workspaceIdRef: `env:${workspaceName}`,
+    models: ['text-embedding-v4'], displayName: 'Bailian embeddings', badge: 'Custom badge',
+    plan: 'Custom plan', desc: 'Custom description',
+  }] });
+  const events = new EventLog(10);
+  const usageLog = new UsageLog({ file: null, dbFile: null });
+  let failCompatible = false;
+  const handler = createRequestHandler({
+    config, catalog: { providers: config.providers }, events, usageLog,
+    fetch: async url => url.includes('/compatible-mode/') && !failCompatible
+      ? Response.json({ data: [{ index: 0, embedding: [1, 2] }], usage: { total_tokens: 2 } })
+      : Response.json({ message: 'upstream failure' }, { status: 500 }),
+  });
+  const server = http.createServer(handler);
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    usageLog.close();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const dashboard = await fetch(`${base}/internal/dashboard`);
+  assert.equal(dashboard.status, 200);
+  const { providers } = await dashboard.json();
+  const card = providers.find(provider => provider.id === 'bailian');
+  assert.equal(card.displayName, 'Bailian embeddings');
+  assert.equal(card.badge, 'Custom badge');
+  assert.equal(card.plan, 'Custom plan');
+  assert.equal(card.desc, 'Custom description');
+
+  const embed = () => fetch(`${base}/v1/embeddings`, {
+    method: 'POST', headers: { authorization: 'Bearer test-gateway', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'text-embedding-v4', input: 'hello' }),
+  });
+  const degraded = await embed();
+  assert.equal(degraded.status, 200);
+  assert.deepEqual((await degraded.json()).data[0].embedding, [1, 2]);
+  failCompatible = true;
+  const failed = await embed();
+  assert.equal(failed.status, 502);
+  await failed.json();
+  delete process.env[keyName];
+  const missing = await embed();
+  assert.equal(missing.status, 500);
+  await missing.json();
+
+  const { logs } = usageLog.query({ from: new Date(Date.now() - 60_000), to: new Date(Date.now() + 1000) });
+  assert.deepEqual(logs.map(({ status, providerId }) => [status, providerId]), [
+    [500, 'bailian'], [502, 'bailian'], [200, 'bailian'],
+  ]);
+  for (const type of ['embeddings_degraded', 'embeddings_error']) {
+    assert.deepEqual(events.list({ type }).map(event => event.providerId), ['bailian']);
+  }
+});
+
+test('QuotaProbe: 余额 ref 配齐 → 按配置 ID 暴露 DashScope 快照', async () => {
   process.env.BSS_AK_ID = 'LTAI5test';
   process.env.BSS_AK_SEC = 'sec';
   const probe = new QuotaProbe({
-    providers: [],
+    providers: [{ ...DASHSCOPE, quota: BSS_REFS }],
     jobs: { probe: { intervalSec: 300, cacheTtlSec: 300 } },
     events: new EventLog(10),
-    embeddings: {
-      type: 'dashscope',
-      balanceAccessKeyIdRef: 'env:BSS_AK_ID',
-      balanceAccessKeySecretRef: 'env:BSS_AK_SEC',
-    },
     fetch: async () => ({ ok: true, status: 200, json: async () => OK_BODY }),
     now: () => 1_700_000_000_000,
   });
   try {
-    assert.deepEqual([...probe.state.keys()], ['dashscope']); // 合成条目（无 apiKey 预检失败）
-    assert.equal(probe.state.get('dashscope').kind, 'aliyun');
-    const r = await probe.refresh('dashscope', { force: true });
+    assert.deepEqual([...probe.state.keys()], ['bailian']);
+    const r = await probe.refresh('bailian', { force: true });
     assert.equal(r.ok, true);
-    const snap = probe.snapshot().dashscope;
+    const snap = probe.snapshot().bailian;
     assert.equal(snap.ok, true);
     assert.equal(snap.quotaBase, BSS_API_BASE);
     assert.equal(snap.balance.total, '19.73');
@@ -142,20 +209,16 @@ test('QuotaProbe: embeddings 余额 ref 配齐 → dashscope 条目 + aliyun 快
 
 test('QuotaProbe: 未配 balance ref → 无 dashscope 条目（卡片维持静态声明）', () => {
   const probe = new QuotaProbe({
-    providers: [], jobs: {}, events: new EventLog(10),
-    embeddings: { type: 'dashscope', apiKeyRef: 'env:X', workspaceIdRef: 'env:Y' },
+    providers: [DASHSCOPE], jobs: {}, events: new EventLog(10),
   });
   assert.equal(probe.state.size, 0);
 });
 
 test('QuotaProbe: balance ref 解析失败（env 缺失）→ 同样不入列', () => {
   const probe = new QuotaProbe({
-    providers: [], jobs: {}, events: new EventLog(10),
-    embeddings: {
-      type: 'dashscope',
-      balanceAccessKeyIdRef: 'env:BSS_MISSING_1',
-      balanceAccessKeySecretRef: 'env:BSS_MISSING_2',
-    },
+    providers: [{ ...DASHSCOPE, quota: {
+      balanceAccessKeyIdRef: 'env:BSS_MISSING_1', balanceAccessKeySecretRef: 'env:BSS_MISSING_2',
+    } }], jobs: {}, events: new EventLog(10),
   });
   assert.equal(probe.state.size, 0);
 });
@@ -165,23 +228,18 @@ test('QuotaProbe: aliyun 探测失败 → backoff + probe_error 事件，快照 
   process.env.BSS_AK_SEC = 'sec';
   const events = new EventLog(10);
   const probe = new QuotaProbe({
-    providers: [], jobs: { probe: {} }, events,
-    embeddings: {
-      type: 'dashscope',
-      balanceAccessKeyIdRef: 'env:BSS_AK_ID',
-      balanceAccessKeySecretRef: 'env:BSS_AK_SEC',
-    },
+    providers: [{ ...DASHSCOPE, ...BSS_REFS }], jobs: { probe: {} }, events,
     fetch: async () => ({ ok: false, status: 403, json: async () => ({ Code: 'Forbidden.RAM' }) }),
     now: () => 1_700_000_000_000,
   });
   try {
-    const r = await probe.refresh('dashscope', { force: true });
+    const r = await probe.refresh('bailian', { force: true });
     assert.equal(r, null);
-    const snap = probe.snapshot().dashscope;
+    const snap = probe.snapshot().bailian;
     assert.equal(snap.ok, false);
     assert.match(snap.lastError, /403/);
     assert.equal(snap.backingOff, true);
-    assert.equal(events.list({ limit: 5 }).some((e) => e.type === 'probe_error' && e.providerId === 'dashscope'), true);
+    assert.equal(events.list({ limit: 5 }).some((e) => e.type === 'probe_error' && e.providerId === 'bailian'), true);
   } finally {
     delete process.env.BSS_AK_ID;
     delete process.env.BSS_AK_SEC;

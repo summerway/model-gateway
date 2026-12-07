@@ -12,6 +12,8 @@
 //  - Team plan (not enabled in MVP): same path + "/team?type=2" with
 //      bigmodel-organization / bigmodel-project headers.
 
+import { parseRetryAfterMs } from './codex-quota.js';
+
 export const GLM_MONITOR_PATH = '/api/monitor/usage/quota/limit';
 
 /** Resolve the monitor host from a provider baseUrl (cc-switch zhipu_quota_base). */
@@ -96,7 +98,7 @@ export function parseGlmQuotaBody(body) {
  * @param {{baseUrl:string, apiKey:string, fetch?:Function, timeoutMs?:number, now?:() => number}} opts
  * @returns {Promise<{ok:boolean, ...}>} parsed result (see parseGlmQuotaBody) plus meta.
  */
-export async function probeGlmQuota({ baseUrl, apiKey, fetch: fetchFn = globalThis.fetch, timeoutMs = 15000 }) {
+export async function probeGlmQuota({ baseUrl, apiKey, fetch: fetchFn = globalThis.fetch, timeoutMs = 15000, now = Date.now }) {
   const url = `${glmQuotaBase(baseUrl)}${GLM_MONITOR_PATH}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -112,6 +114,10 @@ export async function probeGlmQuota({ baseUrl, apiKey, fetch: fetchFn = globalTh
       signal: controller.signal,
     });
     const status = resp.status;
+    if (status === 429) {
+      const retryAfterMs = parseRetryAfterMs(resp.headers?.get?.('retry-after'), now());
+      return { ok: false, tiers: {}, error: 'API error (HTTP 429)', status, ...(retryAfterMs != null ? { retryAfterMs } : {}) };
+    }
     if (status === 401 || status === 403) {
       return { ok: false, tiers: {}, error: `auth failed (HTTP ${status})`, authFailed: true, status };
     }

@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { sendHtml } from '../http.js';
+import { sendBody, sendHtml } from '../http.js';
 
 const CONSOLE_HTML_PATH = fileURLToPath(new URL('./console.html', import.meta.url));
 const FAVICON_PATH = fileURLToPath(new URL('./favicon.png', import.meta.url));
@@ -17,6 +17,14 @@ for (const name of ['gateway', 'collector', 'knowledge', 'automation', 'business
   DASHBOARD_ASSETS.set(`/dashboard/assets/topology/${name}.png`, { file: fileURLToPath(new URL(`./topology-assets/${name}.png`, import.meta.url)), type: 'image/png' });
 }
 let consoleHtmlCache = null;
+const consoleHtmlMemo = {}; // gzip 结果（sendBody memo）：页面每进程只压一次
+/** 静态资源内容按进程生命周期缓存（与页面 HTML 同模式），不再每次请求 readFileSync；gz 由 sendBody 记在条目上 */
+const assetCache = new Map();
+const assetEntry = (file) => {
+  let e = assetCache.get(file);
+  if (!e) { e = { body: readFileSync(file) }; assetCache.set(file, e); }
+  return e;
+};
 let faviconCache = null;
 const etagCache = new Map();
 /** 内容指纹 ETag（首次读取时计算并缓存）。配合 ?v= 版本号双保险：
@@ -57,20 +65,22 @@ export function servePage(req, res, path) {
   if (req.method !== 'GET') return false;
   if (DASHBOARD_ASSETS.has(path)) {
     const { file, type } = DASHBOARD_ASSETS.get(path);
-    const etag = etagOf(file);
-    if (req.headers['if-none-match'] === etag) {
-      res.writeHead(304, { etag, 'cache-control': 'no-cache' });
+    // 同一资源的 gzip / 原文两种编码共用弱 ETag（RFC 9110：强 ETag 不得跨 Content-Encoding 复用）；
+    // 校验时强弱两种写法都认（旧缓存条目里存的是强 ETag）
+    const etag = `W/${etagOf(file)}`;
+    const inm = req.headers['if-none-match'];
+    if (inm === etag || inm === etag.slice(2)) {
+      res.writeHead(304, { etag, 'cache-control': 'no-cache', vary: 'Accept-Encoding' });
       res.end();
       return true;
     }
-    const body = readFileSync(file);
-    res.writeHead(200, { 'content-type': type, 'content-length': body.length, 'cache-control': 'no-cache', etag, 'x-content-type-options': 'nosniff' });
-    res.end(body);
+    const entry = assetEntry(file);
+    sendBody(res, 200, { 'content-type': type, 'cache-control': 'no-cache', etag, 'x-content-type-options': 'nosniff' }, entry.body, entry);
     return true;
   }
   // v0.5：新版控制台（console.html）成为默认页；旧版 index.html 退出路由，
   // /console 与旧别名 /dashboard 永久重定向到 /（书签/外链平滑过渡）
-  if (path === '/') { sendHtml(res, getConsoleHtml()); return true; }
+  if (path === '/') { sendHtml(res, getConsoleHtml(), consoleHtmlMemo); return true; }
   if (path === '/console' || path === '/dashboard') {
     res.writeHead(301, { location: '/' });
     res.end();

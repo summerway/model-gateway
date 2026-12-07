@@ -203,9 +203,120 @@ test('all upstreams fail → 502 with attempts', async () => {
       method: 'POST',
       body: { model: 'm1', messages: [{ role: 'user', content: 'hi' }] },
     });
+    // 503+429 混合收尾非全量 rate_limited → 仍 502（RC3 判定规则）
     assert.equal(resp.status, 502);
     const json = await resp.json();
     assert.ok(json.error.attempts.length >= 2);
+  } finally {
+    delete process.env.TEST_PRIMARY_KEY;
+    delete process.env.TEST_BACKUP_KEY;
+    t.primary.server.close();
+    t.backup.server.close();
+    t.gw.server.close();
+  }
+});
+
+// 2026-11-25 RC3：全量 rate_limited 收尾 → 429 + Retry-After + 合成信封
+function beijingWallClock(msFromNow) {
+  const d = new Date(Date.now() + msFromNow + 8 * 3600_000); // shift to +08:00 wall clock, read as UTC
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+}
+
+function rateLimitTest(name, { primaryBody, backupBody, check }) {
+  test(name, async () => {
+    const t = await setup({
+      primaryHandler: (req, res) => {
+        res.writeHead(429, { 'content-type': 'application/json' });
+        res.end(primaryBody);
+      },
+      backupHandler: (req, res) => {
+        res.writeHead(429, { 'content-type': 'application/json' });
+        res.end(backupBody);
+      },
+    });
+    process.env.TEST_PRIMARY_KEY = 'k1';
+    process.env.TEST_BACKUP_KEY = 'k2';
+    try {
+      const resp = await call(t.gw.url, '/v1/chat/completions', {
+        method: 'POST',
+        body: { model: 'm1', messages: [{ role: 'user', content: 'hi' }] },
+      });
+      assert.equal(resp.status, 429);
+      const ra = Number(resp.headers.get('retry-after'));
+      const json = await resp.json();
+      assert.equal(json.error.type, 'rate_limit_error');
+      assert.match(json.error.message, /rate limited on all providers/);
+      assert.equal(json.gateway.exhausted, true);
+      assert.equal(json.gateway.attempts.length, 2);
+      const rlEvents = t.events.list({ type: 'chain_rate_limited' });
+      assert.equal(rlEvents.length, 1);
+      assert.equal(rlEvents[0].model, 'm1');
+      assert.deepEqual(rlEvents[0].providers, ['primary', 'backup']);
+      check({ ra, json });
+    } finally {
+      delete process.env.TEST_PRIMARY_KEY;
+      delete process.env.TEST_BACKUP_KEY;
+      t.primary.server.close();
+      t.backup.server.close();
+      t.gw.server.close();
+    }
+  });
+}
+
+const glm1308 = (ms) => JSON.stringify({ error: { code: '1308', message: `已达到 5 小时的使用上限。您的限额将在 ${beijingWallClock(ms)} 重置` } });
+const glm1302 = JSON.stringify({ error: { code: '1302', message: '请控制请求频率' } });
+
+rateLimitTest('all rate-limited, every provider quota-exhausted (1308) → Retry-After = earliest reset', {
+  primaryBody: glm1308(2 * 3600_000),
+  backupBody: glm1308(3 * 3600_000),
+  check: ({ ra, json }) => {
+    // 两个渠道都耗尽：取较早的重置时刻（~2h，±时钟偏差容忍），不是默认 20–40s
+    assert.ok(ra >= 7100 && ra <= 7300, `retry-after ${ra} should be ~7200`);
+    assert.equal(json.error.code, '1308');
+    assert.match(json.error.message, /已达到 5 小时的使用上限/); // 上游原文内嵌（客户端重置文本解析可命中）
+    assert.equal(json.gateway.attempts[0].retryAfterMs > 7_000_000, true);
+    assert.equal(json.gateway.attempts[1].retryAfterMs > 10_000_000, true);
+  },
+});
+
+// 2026-11-26 回归：智谱1 1308 额度耗尽 + 智谱2 1302 瞬时限流。原实现剔除无提示尝试，
+// 回了智谱1 的 ~2h 重置时刻并内嵌 1308 原文 → 客户端整任务 defer 到智谱1 重置，
+// 智谱2 明明数十秒后即可用（表现为「没有 fallback 到智谱2」）。
+rateLimitTest('1308 (exhausted) + 1302 (transient) → short Retry-After from the transient provider, no reset text', {
+  primaryBody: glm1308(2 * 3600_000),
+  backupBody: glm1302,
+  check: ({ ra, json }) => {
+    assert.ok(ra >= 20 && ra <= 40, `retry-after ${ra} should be default 20–40s`);
+    assert.equal(json.error.code, '1302');
+    assert.doesNotMatch(json.error.message, /使用上限|重置/); // 体内不得带更晚的重置时刻
+    assert.equal(json.gateway.attempts[0].retryAfterMs > 7_000_000, true);
+    assert.equal(json.gateway.attempts[1].retryAfterMs, null);
+  },
+});
+
+test('all rate-limited with upstream Retry-After header → min passthrough, exact no jitter', async () => {
+  const t = await setup({
+    primaryHandler: (req, res) => {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '120' });
+      res.end(JSON.stringify({ error: { code: '1302', message: 'slow down' } }));
+    },
+    backupHandler: (req, res) => {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '300' });
+      res.end(JSON.stringify({ error: { code: '1302', message: 'slow down' } }));
+    },
+  });
+  process.env.TEST_PRIMARY_KEY = 'k1';
+  process.env.TEST_BACKUP_KEY = 'k2';
+  try {
+    const resp = await call(t.gw.url, '/v1/chat/completions', {
+      method: 'POST',
+      body: { model: 'm1', messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.equal(resp.status, 429);
+    assert.equal(resp.headers.get('retry-after'), '120');
+    const json = await resp.json();
+    assert.equal(json.error.type, 'rate_limit_error');
   } finally {
     delete process.env.TEST_PRIMARY_KEY;
     delete process.env.TEST_BACKUP_KEY;
@@ -253,6 +364,45 @@ test('streaming SSE: chunks piped through unbuffered, no fallback after first by
     t.primary.server.close();
     t.backup.server.close();
     t.gw.server.close();
+  }
+});
+
+test('streaming chat requests include usage for DeepSeek but not GLM', async () => {
+  const seen = [];
+  const sse = 'data: [DONE]\n\n';
+  const upstream = await mockUpstream(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen.push(JSON.parse(Buffer.concat(chunks)));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(sse);
+  });
+  const drivers = ['deepseek', 'glm'];
+  const catalog = {
+    providers: drivers.map((driver) => ({
+      id: driver, driver, models: [driver], apiKeyRef: 'env:TEST_PRIMARY_KEY',
+      baseUrl: `http://127.0.0.1:${upstream.port}/v1/chat/completions`,
+    })),
+  };
+  const config = { gateway: { keys: ['gw-test-key'] } };
+  const gw = await gateway(config, catalog, new EventLog(100));
+  process.env.TEST_PRIMARY_KEY = 'k1';
+  try {
+    for (const model of drivers) {
+      const resp = await call(gw.url, '/v1/chat/completions', {
+        method: 'POST',
+        body: { model, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+      });
+      assert.equal(resp.status, 200);
+      assert.equal(await resp.text(), sse);
+    }
+    assert.deepEqual(seen.map((body) => body.model), drivers);
+    assert.deepEqual(seen[0].stream_options, { include_usage: true });
+    assert.equal(Object.hasOwn(seen[1], 'stream_options'), false);
+  } finally {
+    delete process.env.TEST_PRIMARY_KEY;
+    upstream.server.close();
+    gw.server.close();
   }
 });
 
@@ -740,6 +890,43 @@ const ANTHROPIC_SSE = [
   'event: message_stop\ndata: {"type":"message_stop"}\n\n',
 ];
 
+test('POST /v1/messages requires both Anthropic transport support and a native URL', async () => {
+  const seen = [];
+  const upstream = await mockUpstream((req, res) => {
+    seen.push(req.url);
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"type":"message"}');
+  });
+  const baseUrl = `http://127.0.0.1:${upstream.port}`;
+  const common = { baseUrl, models: ['m1'], apiKeyRef: 'env:TEST_PRIMARY_KEY' };
+  const catalog = {
+    providers: [
+      { ...common, id: 'unsupported', driver: 'dashscope', anthropicBaseUrl: `${baseUrl}/unsupported` },
+      { ...common, id: 'no-url', driver: 'glm' },
+      { ...common, id: 'native', driver: 'deepseek', anthropicBaseUrl: `${baseUrl}/native` },
+    ],
+  };
+  const config = { gateway: { keys: ['gw-test-key'] } };
+  const events = new EventLog(100);
+  const gw = await gateway(config, catalog, events);
+  process.env.TEST_PRIMARY_KEY = 'k1';
+  try {
+    const resp = await call(gw.url, '/v1/messages', {
+      method: 'POST',
+      body: { model: 'm1', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.equal(resp.status, 200);
+    assert.deepEqual(await resp.json(), { type: 'message' });
+    assert.deepEqual(seen, ['/native/v1/messages']);
+    assert.deepEqual(events.list({ type: 'fallback' }), []);
+  } finally {
+    delete process.env.TEST_PRIMARY_KEY;
+    upstream.server.close();
+    gw.server.close();
+  }
+});
+
 test('POST /v1/messages native passthrough: SSE + tool_use verbatim, body/headers forwarded', async () => {
   let seen = null;
   const t = await setupNative({
@@ -815,6 +1002,42 @@ test('POST /v1/messages native passthrough: primary 429 → backup (before first
     const json = await resp.json();
     assert.equal(json.content[0].text, 'ok');
     assert.ok(t.events.list({}).some((e) => e.type === 'fallback'));
+  } finally {
+    t.close();
+  }
+});
+
+test('POST /v1/messages: all rate-limited → 429 + Retry-After + Anthropic envelope', async () => {
+  const t = await setupNative({
+    primaryHandler: (req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(429, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'limit reached' } }));
+      });
+    },
+    backupHandler: (req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(429, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'limit reached' } }));
+      });
+    },
+  });
+  try {
+    const resp = await call(t.gw.url, '/v1/messages', {
+      method: 'POST',
+      body: { model: 'glm-5.3', max_tokens: 10, messages: [{ role: 'user', content: 'x' }] },
+    });
+    assert.equal(resp.status, 429);
+    // 无解析线索 → 抹动默认 20–40s
+    const ra = Number(resp.headers.get('retry-after'));
+    assert.ok(ra >= 20 && ra <= 40, `retry-after ${ra} in [20,40]`);
+    const json = await resp.json();
+    assert.equal(json.type, 'error');
+    assert.equal(json.error.type, 'rate_limit_error');
+    assert.match(json.error.message, /rate limited on all providers/);
+    assert.equal(json.gateway.attempts.length, 2);
   } finally {
     t.close();
   }

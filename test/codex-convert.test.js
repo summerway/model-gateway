@@ -15,6 +15,15 @@ const readFixture = (f) => JSON.parse(readFileSync(path.join(FIXTURES, f), 'utf8
 const readFixtureText = (f) => readFileSync(path.join(FIXTURES, f), 'utf8');
 
 describe('chatToResponses（请求方向）', () => {
+  test('passes through only non-empty string prompt cache keys', () => {
+    const body = { model: 'gpt-6-sol', messages: [{ role: 'user', content: 'Hi' }] };
+    assert.equal(chatToResponses({ ...body, prompt_cache_key: 'session-key' }).prompt_cache_key, 'session-key');
+    assert.equal(Object.hasOwn(chatToResponses(body), 'prompt_cache_key'), false);
+    for (const value of ['', null, 42, {}]) {
+      assert.equal(Object.hasOwn(chatToResponses({ ...body, prompt_cache_key: value }), 'prompt_cache_key'), false);
+    }
+  });
+
   test('system 聚合为 instructions；user/assistant 进 input', () => {
     const out = chatToResponses({
       model: 'gpt-6-sol',
@@ -35,6 +44,85 @@ describe('chatToResponses（请求方向）', () => {
     assert.deepEqual(out.input[0].content, [{ type: 'input_text', text: 'Hi' }]);
     assert.equal(out.stream, false);
     assert.equal(out.store, false); // codex backend 强制无状态
+    assert.deepStrictEqual(out, {
+      model: 'gpt-6-sol',
+      input: [
+        { role: 'user', content: [{ type: 'input_text', text: 'Hi' }] },
+        { role: 'assistant', content: [{ type: 'output_text', text: 'Hello' }] },
+        { role: 'user', content: [{ type: 'input_text', text: 'Bye' }] },
+      ],
+      stream: false, store: false, instructions: 'Be terse.',
+    });
+    assert.equal(Object.hasOwn(out, 'text'), false);
+  });
+
+  test('json_schema 映射 name/schema/strict/description', () => {
+    const schema = { type: 'object', properties: { answer: { type: 'string' } } };
+    const out = chatToResponses({
+      model: 'gpt-6-luna', messages: [],
+      response_format: {
+        type: 'json_schema', json_schema: { name: 'answer', schema, strict: true, description: 'An answer' },
+      },
+    });
+    assert.deepStrictEqual(out.text, {
+      format: { type: 'json_schema', name: 'answer', schema, strict: true, description: 'An answer' },
+    });
+  });
+
+  test('json_schema name/strict 缺省或 null 时用默认值；空 description 省略', () => {
+    const schema = { type: 'object', properties: {} };
+    for (const json_schema of [
+      { schema },
+      { schema, name: null, strict: null, description: '' },
+    ]) {
+      const out = chatToResponses({ response_format: { type: 'json_schema', json_schema } });
+      assert.deepStrictEqual(out.text, {
+        format: { type: 'json_schema', name: 'response', schema, strict: false },
+      });
+    }
+  });
+
+  test('json_object 仅在非 instructions 文本含 json 时映射（大小写不敏感）', () => {
+    for (const role of ['user', 'assistant', 'tool']) {
+      for (const content of ['Return JSON', [{ type: 'text', text: 'Return JsOn' }]]) {
+        const out = chatToResponses({ messages: [{ role, content }], response_format: { type: 'json_object' } });
+        assert.deepStrictEqual(out.text, { format: { type: 'json_object' } });
+      }
+    }
+  });
+
+  test('json_object 缺少 input json 时忽略，instructions 和图片 URL 不算文本', () => {
+    for (const messages of [
+      [], [{ role: 'user', content: 'hello' }],
+      [{ role: 'system', content: 'Return JSON' }, { role: 'user', content: 'hello' }],
+      [{ role: 'developer', content: 'Return json' }, { role: 'user', content: 'hello' }],
+      [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/json.png' } }] }],
+    ]) {
+      const out = chatToResponses({ messages, response_format: { type: 'json_object' } });
+      assert.equal(Object.hasOwn(out, 'text'), false);
+    }
+  });
+
+  test('text、未知类型与畸形 response_format 忽略，不抛错', () => {
+    const schema = { type: 'object' };
+    for (const response_format of [
+      undefined, null, false, 42, 'json_object', [], {},
+      { type: 'text' }, { type: 'unknown' }, { type: 'json_schema' },
+      { type: 'json_schema', json_schema: null },
+      { type: 'json_schema', json_schema: [] },
+      { type: 'json_schema', json_schema: 'invalid' },
+      { type: 'json_schema', json_schema: {} },
+      { type: 'json_schema', json_schema: { schema: null } },
+      { type: 'json_schema', json_schema: { schema: [] } },
+      { type: 'json_schema', json_schema: { schema: 'invalid' } },
+      { type: 'json_schema', json_schema: { schema, name: 42 } },
+      { type: 'json_schema', json_schema: { schema, strict: 'true' } },
+      { type: 'json_schema', json_schema: { schema, description: 42 } },
+    ]) {
+      const out = chatToResponses({ response_format });
+      assert.equal(Object.hasOwn(out, 'text'), false, JSON.stringify(response_format));
+      assert.deepStrictEqual(out, chatToResponses({}));
+    }
   });
 
   test('多模态 image_url → input_image；max_tokens/temperature/reasoning 映射', () => {

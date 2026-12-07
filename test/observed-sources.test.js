@@ -5,7 +5,9 @@ import { readFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SOURCES, sourceById, sourceByPath } from '../src/monitor/sources/index.js';
+import { SOURCES, sourceById, sourceByPath, quotaPushSources, createObservedSourceRegistry } from '../src/monitor/sources/index.js';
+import { defaultRegistry } from '../src/providers/index.js';
+import { createDriverRegistry } from '../src/providers/registry.js';
 import { observedAllowed } from '../src/monitor/store.js';
 import { createMonitorRoutes } from '../src/monitor/internal-routes.js';
 import { validateSchema } from '../src/config-schema.js';
@@ -18,11 +20,64 @@ const event = { id: 'a'.repeat(64), ts: new Date(now).toISOString(), model: 'cla
 const normalized = () => sourceById('claude-code').validateBatch({ events: [event] }, { now, device: 'mac' })[0];
 
 test('registry exposes both source ids and stored paths', () => {
-  assert.deepEqual([...SOURCES.keys()], ['codex', 'claude-code']);
+  assert.deepEqual([...SOURCES.keys()], ['codex', 'claude-code', 'antigravity']);
   assert.equal(sourceByPath('claude-code'), sourceById('claude-code'));
   assert.equal(sourceByPath('codex-local'), sourceById('codex'));
+  assert.equal(sourceByPath('antigravity'), sourceById('antigravity'));
   assert.equal(sourceById('unknown'), undefined);
   assert.equal(sourceByPath('unknown'), undefined);
+});
+
+test('registry discovers an additional observed driver from its manifest', async () => {
+  const gemini = defaultRegistry.getManifest('gemini');
+  const observed = {
+    sourceId: 'fourth-source', clientId: 'fourth-client', path: 'fourth-local',
+    providerScopeAliases: ['fourth-obs', 'fourth-local'], fillsMonitorModels: false,
+  };
+  const manifest = {
+    ...gemini, driver: 'fourth-obs',
+    capabilities: { ...gemini.capabilities, activation: false, observed },
+  };
+  const mod = {
+    ...sourceById('antigravity'), id: observed.sourceId, clientId: observed.clientId,
+    path: observed.path, providerScopeAliases: observed.providerScopeAliases,
+  };
+  const customRegistry = createDriverRegistry([...defaultRegistry.listManifests(), manifest], {
+    observedLoaders: { 'fourth-obs': async () => mod },
+  });
+  const custom = await createObservedSourceRegistry(customRegistry);
+  assert.deepEqual([...custom.SOURCES.keys()], ['codex', 'claude-code', 'antigravity', mod.id]);
+  assert.equal(custom.SOURCES.get(mod.id), mod);
+  assert.equal(custom.sourceById(mod.id), mod);
+  assert.equal(custom.sourceByPath(mod.path), mod);
+  assert.deepEqual(custom.quotaPushSources(), [sourceById('antigravity'), mod]);
+});
+
+test('SOURCES entries carry manifest-aligned clientId / providerScopeAliases from provider observed drivers', () => {
+  // 与驱动清单 capabilities.observed 对齐：sourceId/clientId/path/providerScopeAliases
+  assert.deepEqual(
+    [...SOURCES.values()].map((s) => [s.id, s.clientId, s.path, [...s.providerScopeAliases]]),
+    [
+      ['codex', 'codex-cli', 'codex-local', ['codex', 'codex-local']],
+      ['claude-code', 'claude-code', 'claude-code', ['claude', 'claude-code']],
+      ['antigravity', 'antigravity-cli', 'antigravity', ['gemini', 'antigravity']],
+    ],
+  );
+});
+
+test('quotaPushSources returns exactly the quota-push-capable sources (antigravity)', () => {
+  assert.deepEqual(quotaPushSources(), [sourceById('antigravity')]);
+  const hooks = sourceById('antigravity').quotaHooks;
+  assert.equal(hooks.wireProviderId, 'gemini');
+  assert.equal(typeof hooks.validateQuota, 'function');
+  assert.equal(typeof hooks.fetchQuota, 'function');
+  assert.equal(typeof hooks.findLogin, 'function');
+  assert.equal(typeof hooks.defaultBin, 'function');
+  assert.equal(typeof hooks.logDir, 'function');
+  assert.deepEqual(hooks.defaultKeychain, { service: 'gemini', account: 'antigravity' });
+  for (const id of ['codex', 'claude-code']) {
+    assert.equal(sourceById(id).supportsQuotaPush, undefined, `${id} 不是额度推送源`);
+  }
 });
 
 test('observedAllowed preserves official subscriptions and historical paths', () => {
@@ -32,6 +87,9 @@ test('observedAllowed preserves official subscriptions and historical paths', ()
     ['observed', 'claude-code', undefined, false],
     ['observed', 'codex-local', 'anything', true],
     ['observed', 'codex-local', undefined, true],
+    ['observed', 'antigravity', 'gemini-test', true],
+    ['observed', 'antigravity', 'glm-5.3', false],
+    ['observed', 'antigravity', undefined, false],
     ['observed', 'legacy-path', 'glm-5.3', true],
     ['served', 'claude-code', 'glm-5.3', true],
   ]) assert.equal(observedAllowed({ kind, path, model }), expected, `${kind}/${path}/${model}`);
@@ -164,4 +222,39 @@ test('collector discovers registered sources without a built-in plan', async (t)
   assert.deepEqual(calls[0].state, {});
   assert.equal(typeof calls[0].now, 'number');
   assert.ok(existsSync(join(stateDir, `${id}-usage.json`)));
+});
+
+test('/internal/usage/quota dispatches through the source quotaHooks (wireProviderId storage)', async (t) => {
+  const stored = [];
+  const route = createMonitorRoutes({
+    config: { observedUsage: { enabled: true } }, catalog: { providers: [] },
+    usageLog: { importSubscription(rows) { return rows.length; } },
+    observedQuota: { set: (wireId, snap, device) => { stored.push([wireId, snap, device]); return true; } },
+  });
+  const server = createServer((req, res) => {
+    req.mgAuthorized = true;
+    const url = new URL(req.url, 'http://localhost');
+    route(req, res, url, url.pathname).catch((err) => res.destroy(err));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const post = (body) => fetch(`http://127.0.0.1:${server.address().port}/internal/usage/quota`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const quota = { fiveHour: { usedPercent: 10, resetsAt: null }, weekly: { usedPercent: 5, resetsAt: null }, groups: [] };
+  const fetchedAt = new Date().toISOString();
+  // 非 quota-push 源（codex 在 SOURCES 里但没声明 supportsQuotaPush）→ unknown_source
+  assert.equal((await post({ source: 'codex', fetchedAt, quota })).status, 400);
+  assert.equal((await post({ source: 'unknown', fetchedAt, quota })).status, 400);
+  // 无效快照体（validateQuota 抛错）→ 400 无效的额度快照
+  assert.equal((await post({ source: 'antigravity', fetchedAt, quota: { fiveHour: null, weekly: null } })).status, 400);
+  assert.deepEqual(stored, []);
+  // 合法 antigravity 快照 → 经 quotaHooks.validateQuota 校验、按 wireProviderId='gemini' 存储
+  const ok = await post({ source: 'antigravity', device: 'mac-mini', fetchedAt, quota });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(await ok.json(), { ok: true, stored: true });
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0][0], 'gemini', 'wire id 来自 quotaHooks.wireProviderId');
+  assert.equal(stored[0][1].fiveHour.usedPercent, 10);
+  assert.equal(stored[0][2], 'mac-mini');
 });

@@ -74,7 +74,10 @@ test('an exact 500-row batch triggers the final empty scan', async (t) => {
   const messages = [];
   assert.equal(await runCollect({ ...opts, log: (line) => messages.push(line) }), 0);
   assert.equal(sent.length, 2);
-  assert.equal(messages.filter((line) => line.includes('已同步 0 条')).length, 2);
+  // 满批后补一轮空扫描：codex/claude-code 各一条零计数日志；antigravity 目录不存在，每轮都记零计数
+  for (const src of ['codex', 'claude-code', 'antigravity']) {
+    assert.equal(messages.filter((line) => line.includes(`[usage-sync] ${src} 已同步 0 条`)).length, src === 'antigravity' ? 2 : 1);
+  }
 });
 
 for (const [args, deviceEnv, expected] of [
@@ -184,4 +187,43 @@ test('legacy script preserves mac default, explicit env-file, and --sources', as
   delete env.USAGE_SYNC_DEVICE;
   await promisify(execFile)(process.execPath, ['scripts/mac-usage-sync.js', '--env-file', file, '--once', '--sources=claude-code'], { env });
   assert.deepEqual(sent.map((b) => [b.source, b.device]), [['claude-code', 'mac']]);
+});
+
+// MG84：端到端同步周期预算 —— 额度推送间隔 ANTIGRAVITY_QUOTA_INTERVAL_SEC 默认 300s（1–5 分钟
+// 最差阶段新鲜度预算），最小门 180s，低于门/非法值回退 300s。用「上次尝试在 200 秒前」的水位
+// 区分三种间隔：300s 门内跳过、180s 门已到期立即重采、60s（低于门）回退 300s 门内跳过。
+test('ANTIGRAVITY_QUOTA_INTERVAL_SEC: default 300s, 180 accepted, below 180 falls back to 300s', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'mg84-quota-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const bin = join(home, 'agy'); writeFileSync(bin, '');
+  mkdirSync(join(home, 'state'), { recursive: true });
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/antigravity-usage.json', import.meta.url), 'utf8'));
+  const quotaPushes = [];
+  const usageRuns = [];
+  const mk = (env) => ({
+    argv: ['--once', '--sources=antigravity'], home, platform: process.platform, log: () => {},
+    env: { MODEL_GATEWAY_URL: 'https://gw.example', USAGE_SYNC_KEY: 'k', USAGE_SYNC_STATE_DIR: join(home, 'state'), ANTIGRAVITY_CLI_BIN: bin, ...env },
+    fetchFn: async (url) => { if (url.pathname === '/internal/usage/quota') quotaPushes.push(url.pathname); return { ok: true, json: async () => ({}) }; },
+    execFileFn: (b, a, o, cb) => { if (a[0] === '-p' && a[1] === '/usage') usageRuns.push(a.join(' ')); return cb(null, JSON.stringify(fixture)); },
+    execFileSyncFn: () => { throw Object.assign(new Error('SecKeychainSearchCopyNext: The specified item could not be found.'), { status: 44 }); },
+  });
+  // 水位固定在 200 秒前：位于 300s 门内、已过 180s 门
+  const seed = () => writeFileSync(join(home, 'state', 'antigravity-quota.json'), JSON.stringify({ lastAttemptAt: Date.now() - 200_000, lastSuccessAt: Date.now() - 200_000, account: 'quota@test' }));
+
+  seed();
+  assert.equal(await runCollect(mk({})), 0);
+  assert.deepEqual(quotaPushes, [], '缺省 300s：200 秒前在门内，跳过额度推送');
+  assert.deepEqual(usageRuns, [], 'agy /usage 不执行');
+
+  quotaPushes.length = 0; usageRuns.length = 0;
+  seed();
+  assert.equal(await runCollect(mk({ ANTIGRAVITY_QUOTA_INTERVAL_SEC: '180' })), 0);
+  assert.deepEqual(quotaPushes, ['/internal/usage/quota'], '180（最小门）被接受：200 秒前已到期，立即重采');
+  assert.equal(usageRuns.length, 1, '跑一次 agy /usage');
+
+  quotaPushes.length = 0; usageRuns.length = 0;
+  seed();
+  assert.equal(await runCollect(mk({ ANTIGRAVITY_QUOTA_INTERVAL_SEC: '60' })), 0);
+  assert.deepEqual(quotaPushes, [], '低于 180s 门（60）回退 300s：200 秒前在门内，跳过');
+  assert.deepEqual(usageRuns, [], 'agy /usage 不执行');
 });

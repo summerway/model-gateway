@@ -4,7 +4,9 @@ import http from 'node:http';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { ConfigChanges } from '../src/admin/config-changes.js';
 import { createRequestHandler } from '../src/gateway/router.js';
 import { validateConfig } from '../src/config.js';
@@ -18,7 +20,7 @@ process.env.MG14_ACCESS = 'synthetic-access';
 const rawConfig = () => ({
   gateway: { adminKeyRef: 'env:MG14_ADMIN', keys: [{ key: 'env:MG14_GATEWAY', app: 'cli' }] },
   dashboard: { accessKeyRef: 'env:MG14_ACCESS' },
-  providers: [{ id: 'codex', type: 'codex', models: ['gpt-6-sol'] }],
+  providers: [{ id: 'codex', driver: 'codex', models: ['gpt-6-sol'] }],
   jobs: { probe: { intervalSec: 300 }, activate: { enabled: false } },
   observedUsage: { enabled: true, devices: [{ name: 'mac-mini', keyRef: 'env:MG14_DEVICE' }] },
 });
@@ -30,7 +32,7 @@ async function fixture(t, options = {}) {
   const raw = options.raw ?? rawConfig();
   const configPath = join(dir, options.yaml ? 'config.yaml' : 'config.json');
   const original = options.yaml
-    ? 'gateway:\n  keys:\n    - env:MG14_GATEWAY\nproviders:\n  - id: codex\n    type: codex\n    models:\n      - gpt-6-sol\njobs:\n  activate:\n    enabled: false\n'
+    ? 'gateway:\n  keys:\n    - env:MG14_GATEWAY\nproviders:\n  - id: codex\n    driver: codex\n    models:\n      - gpt-6-sol\njobs:\n  activate:\n    enabled: false\n'
     : JSON.stringify(raw, null, 2) + '\n';
   writeFileSync(configPath, original, { mode: 0o640 });
   const config = validateConfig(raw);
@@ -138,6 +140,159 @@ test('preview then apply backs up JSON, reloads providers, preserves permissions
   const jobs = await preview(f, [{ op: 'replace', path: '/jobs/probe/intervalSec', value: 600 }]);
   assert.equal(jobs.body.restartRequired, true);
   assert.ok(jobs.body.warnings.length);
+});
+
+test('preview, apply and rollback use raw provider indexes even when monitor entries precede Codex', async t => {
+  const raw = rawConfig();
+  const codex = raw.providers[0];
+  const gemini = { id: 'gemini', driver: 'gemini', plan: 'Pro', activation: { model: 'gemini-flash' } };
+  raw.providers.unshift(gemini);
+  const f = await fixture(t, { raw });
+  const onDisk = () => JSON.parse(readFileSync(f.configPath, 'utf8'));
+
+  const before = await f.request('/config');
+  assert.equal(before.status, 200);
+  assert.deepEqual(before.body.config.providers, [gemini, codex]);
+
+  const plan = await preview(f, [{ op: 'replace', path: '/providers/0/plan', value: 'Ultra' }]);
+  assert.equal(plan.status, 200);
+  assert.equal(plan.body.restartRequired, false);
+  assert.deepEqual(plan.body.diff, [{ path: '/providers/0/plan', before: 'Pro', after: 'Ultra' }]);
+  assert.deepEqual(onDisk(), raw);
+  assert.equal((await apply(f, plan.body.changeId)).status, 200);
+  const updatedGemini = { ...gemini, plan: 'Ultra' };
+  assert.deepEqual(onDisk(), { ...raw, providers: [updatedGemini, codex] });
+  const after = await f.request('/config');
+  assert.equal(after.status, 200);
+  assert.deepEqual(after.body.config.providers, [updatedGemini, codex]);
+
+  for (const patch of [
+    { op: 'replace', path: '/providers/0/activation/model', value: 'gemini-pro' },
+    { op: 'add', path: '/providers/0/enabled', value: false },
+    { op: 'add', path: '/providers/1/timeoutSec', value: 60 },
+    { op: 'add', path: '/providers/-', value: { ...codex, id: 'codex-backup' } },
+  ]) {
+    const result = await preview(f, [patch]);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(result.body.restartRequired, true, patch.path);
+  }
+
+  const remove = await preview(f, [
+    { op: 'test', path: '/providers/0/id', value: 'gemini' },
+    { op: 'test', path: '/providers/1/id', value: 'codex' },
+    { op: 'remove', path: '/providers/0' },
+  ]);
+  assert.equal(remove.status, 200);
+  assert.equal(remove.body.restartRequired, true);
+  assert.ok(remove.body.diff.some(diff => diff.path === '/providers/0/id' && diff.before === 'gemini' && diff.after === 'codex'));
+  assert.deepEqual(remove.body.diff.find(diff => diff.path === '/providers/1'), { path: '/providers/1', before: codex, after: null });
+  assert.equal((await apply(f, remove.body.changeId)).status, 200);
+  assert.deepEqual(onDisk(), { ...raw, providers: [codex] });
+
+  assert.equal((await f.request('/config/rollback', { method: 'POST' })).status, 200);
+  assert.deepEqual(onDisk(), { ...raw, providers: [updatedGemini, codex] });
+  assert.equal(f.reloads(), 3);
+});
+
+test('server reload updates monitor cards, availability quota, and Claude and DashScope models', { timeout: 10_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mg74a-reload-'));
+  const raw = rawConfig();
+  Object.assign(raw.gateway, { host: '127.0.0.1', port: 0 });
+  raw.providers.unshift({ id: 'gemini', driver: 'gemini', plan: 'Pro', models: ['gemini-old'] });
+  raw.providers.push(
+    { id: 'claude', driver: 'claude', credentialFile: join(dir, 'credentials.json'), sessionDir: dir, models: ['claude-old'] },
+    { id: 'dashscope', driver: 'dashscope', apiKeyRef: 'env:MG14_DASHSCOPE',
+      workspaceIdRef: 'env:MG14_WORKSPACE', models: ['embedding-old'] },
+  );
+  writeFileSync(join(dir, 'config.json'), JSON.stringify(raw));
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../src/server.js', import.meta.url))], {
+    cwd: dir,
+    env: { ...process.env, MODEL_GATEWAY_DEMO: '1', MODEL_GATEWAY_CONFIG_DIR: dir,
+      EVENT_LOG_FILE: join(dir, 'events.jsonl'), MG14_GATEWAY: 'synthetic-gateway' },
+  });
+  const closed = once(child, 'close');
+  t.after(async () => {
+    child.kill('SIGKILL');
+    await closed;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const port = await new Promise((resolve, reject) => {
+    let stdout = '';
+    child.stdout.on('data', chunk => {
+      stdout += chunk;
+      const match = /listening on 127\.0\.0\.1:(\d+)/.exec(stdout);
+      if (match) resolve(match[1]);
+    });
+    closed.then(([code]) => reject(new Error(`Gateway exited (${code}): ${stderr}`)), reject);
+  });
+  const request = async (path, { method = 'GET', body, token = 'synthetic-admin' } = {}) => {
+    const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+      method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(3000),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  const post = (path, body, token) => request(path, { method: 'POST', body, token });
+  const dashboard = async () => (await request('/internal/dashboard')).body.providers;
+  const availability = query => request(`/v1/availability?${query}`, { token: 'synthetic-gateway' });
+  const change = async patch => {
+    const result = await post('/admin/v1/config/changes', { patch });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal((await post(`/admin/v1/config/changes/${result.body.changeId}/apply`)).status, 200);
+    return result.body.restartRequired;
+  };
+
+  assert.equal((await dashboard()).find(provider => provider.id === 'gemini').plan, 'Pro');
+  const fetchedAt = new Date().toISOString();
+  const quota = await post('/internal/usage/quota', {
+    source: 'antigravity', fetchedAt, quota: { fiveHour: { usedPercent: 50, resetsAt: null } },
+  }, 'synthetic-device');
+  assert.deepEqual(quota, { status: 200, body: { ok: true, stored: true } });
+  assert.equal(await change([
+    { op: 'replace', path: '/providers/0/plan', value: 'Ultra' },
+    { op: 'add', path: '/providers/0/displayName', value: 'Custom Gemini' },
+    { op: 'replace', path: '/providers/0/models', value: ['gemini-new'] },
+  ]), false);
+  const card = (await dashboard()).find(provider => provider.id === 'gemini');
+  assert.equal(card.plan, 'Ultra');
+  assert.equal(card.displayName, 'Custom Gemini');
+  assert.deepEqual(card.models.map(model => model.id), ['gemini-new']);
+  assert.equal((await availability('model=gemini-old')).status, 404);
+  assert.equal(await change([{ op: 'replace', path: '/providers/0/id', value: 'gemini-custom' }]), true);
+  assert.equal((await availability('provider=gemini')).status, 404);
+  const updated = await availability('model=gemini-new');
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.providers[0].id, 'gemini-custom');
+  assert.equal(updated.body.providers[0].fetchedAt, fetchedAt);
+  assert.equal(Object.hasOwn(updated.body.providers[0], 'plan'), false);
+  assert.equal(await change([{ op: 'add', path: '/providers/0/enabled', value: false }]), true);
+  assert.equal((await availability('provider=gemini-custom')).status, 404);
+  assert.ok(!(await dashboard()).some(provider => provider.id === 'gemini-custom'));
+
+  const modelLists = () => Promise.all([
+    request('/v1/models', { token: 'synthetic-gateway' }),
+    request('/admin/v1/models'),
+  ]);
+  const embedding = model => post('/v1/embeddings', { model, input: '' }, 'synthetic-gateway');
+  for (const result of await modelLists()) {
+    assert.equal(result.status, 200);
+    assert.ok(result.body.data.some(model => model.id === 'claude-old'));
+  }
+  assert.match((await embedding('embedding-old')).body.error.message, /"input" must/);
+  assert.equal(await change([
+    { op: 'replace', path: '/providers/2/models', value: ['claude-new'] },
+    { op: 'replace', path: '/providers/3/models', value: ['embedding-new'] },
+  ]), false);
+  for (const result of await modelLists()) {
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.data.filter(model => model.id.startsWith('claude-')).map(model => model.id), ['claude-new']);
+  }
+  assert.match((await embedding('embedding-old')).body.error.message, /not served.*available: embedding-new/);
+  assert.match((await embedding('embedding-new')).body.error.message, /"input" must/);
+  assert.equal(await change([{ op: 'add', path: '/providers/3/enabled', value: false }]), true);
+  assert.equal((await embedding('embedding-new')).status, 404);
 });
 
 test('invalid patch, failed test, secret literals, invalid config and malformed body use structured errors', async t => {
@@ -271,15 +426,17 @@ test('migration CLI handles yaml/yml, refuses existing targets, and keeps origin
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const ext of ['yaml', 'yml']) {
     const source = join(dir, `config.${ext}`);
-    const text = '# comment\nproviders:\n  - id: codex\n    type: codex\n    models:\n      - gpt-6-sol\n';
+    const text = '# comment\ngateway:\n  keys:\n    - env:MG14_GATEWAY\nproviders:\n  - id: codex\n    type: codex\n    models:\n      - gpt-6-sol\n';
     writeFileSync(source, text);
     const cli = ext === 'yaml' ? ['scripts/config-migrate.js', dir] : ['bin/model-gateway.js', 'config', 'migrate', dir];
     const result = spawnSync(process.execPath, cli, { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /YAML 注释不会保留/);
+    assert.match(result.stderr, /YAML 注释不会保留/);
     assert.equal(readFileSync(source + '.bak', 'utf8'), text);
     assert.equal(existsSync(source), false);
-    assert.equal(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')).providers[0].id, 'codex');
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')).providers[0], {
+      id: 'codex', driver: 'codex', models: ['gpt-6-sol'],
+    });
     writeFileSync(source, text);
     const conflict = spawnSync(process.execPath, cli, { encoding: 'utf8' });
     assert.equal(conflict.status, 1);

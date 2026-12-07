@@ -30,6 +30,10 @@ export function classifyFailure(err) {
   // 网关自身超时 abort（fetchUpstream timer）：上游慢生成≠不可达，与 network
   // 分开——retriable 切链但不计入熔断（2026-10-26 智谱高峰降速事故修订）。
   if (err.kind === 'timeout') return 'timeout';
+  // 显式传输层标记（2026-11-25 RC2 修订）：fetchUpstream 的 catch 对非 abort
+  // 传输错误一律 kind='network'（不再依赖 name/code 白名单——UND_ERR_SOCKET、
+  // connect 超时等都能正确落位并喂熔断；codex 映射的 kind:'network' 同步生效）。
+  if (err.kind === 'network') return 'network';
   if (err.kind === 'auth') return 'auth';
   if (err.status === 429) return 'rate_limited';
   if (err.status !== undefined && err.status >= 500) return 'server_error';
@@ -98,6 +102,11 @@ export async function runFallbackChain(chain, attempt, opts = {}) {
         reason,
         status: err.status,
         durationMs: Date.now() - startedAt,
+        // 429 重试提示（2026-11-25 RC3）：来自 retryResponse，链收尾时取各尝试
+        // 最小值透传给客户端；upstreamText 供信封体引用「最小 Retry-After 对应的
+        // 那次尝试」的上游原文（避免头部与体自相矛盾）。
+        retryAfterMs: err.retryResponse?.retryAfterMs ?? null,
+        upstreamText: err.retryResponse?.body?.slice(0, 512) ?? null,
       });
       const hasMore = i + 1 < chain.length;
       if (!hasMore || !isRetriable(err)) break;

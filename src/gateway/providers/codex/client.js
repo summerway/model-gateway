@@ -42,14 +42,28 @@ const UNSUPPORTED_SAMPLING_PARAMS = ['temperature', 'top_p'];
 export const CODEX_SESSION_HEADERS = [
   'session-id', 'session_id', 'thread-id', 'conversation_id',
   'x-client-request-id', 'x-codex-window-id', 'x-codex-turn-metadata',
+  'x-codex-turn-state',
 ];
 
-/** 从入站请求头（node IncomingHttpHeaders，键已小写）挑出会话粘性头。 */
-export function pickCodexSessionHeaders(headers = {}) {
+/**
+ * 从入站请求头（node IncomingHttpHeaders，键已小写）挑出会话粘性头。
+ * Nginx/NPM 默认 underscores_in_headers off 会丢弃 session_id（下划线），仅保留 session-id（连字符）；
+ * 此处双向补齐 session_id ↔ session-id，并在两者都缺省时用 body.prompt_cache_key 兜底，
+ * 确保上游 ChatGPT Codex 后端稳定收到 session_id 完成副本粘性路由。
+ */
+export function pickCodexSessionHeaders(headers = {}, { fallbackSessionId } = {}) {
   const picked = {};
   for (const name of CODEX_SESSION_HEADERS) {
     const value = headers[name];
     if (typeof value === 'string' && value.length > 0) picked[name] = value;
+  }
+  if (picked['session-id'] && !picked.session_id) {
+    picked.session_id = picked['session-id'];
+  } else if (picked.session_id && !picked['session-id']) {
+    picked['session-id'] = picked.session_id;
+  } else if (!picked.session_id && !picked['session-id'] && typeof fallbackSessionId === 'string' && fallbackSessionId.length > 0) {
+    picked.session_id = fallbackSessionId;
+    picked['session-id'] = fallbackSessionId;
   }
   return picked;
 }
@@ -104,8 +118,9 @@ export class CodexClient {
     const token = await this.tokenManager.getAccessToken();
     const accountId = this.tokenManager.credentials.accountId;
     if (!token) throw new OAuthError('token manager returned empty access token');
+    const fallbackSessionId = typeof payload?.prompt_cache_key === 'string' ? payload.prompt_cache_key : undefined;
     const headers = {
-      ...pickCodexSessionHeaders(extraHeaders),
+      ...pickCodexSessionHeaders(extraHeaders, { fallbackSessionId }),
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
       originator: this.originator,

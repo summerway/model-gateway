@@ -133,20 +133,22 @@ export function seedDemo({ usageLog, events, quotaProbe, activator, inbox, prici
       // 欠费演示（codex：demo 的 GPT 订阅渠道）——负余额复刻 2026-11 deepseek 事故形态，
       // 供消息提醒铃铛 → 概览卡片高亮链路演示；deepseek 保持正余额对照。代价：codex
       // 不再种 5h 窗口 tiers/激活锚点（glm-coding 与 claude 仍保留该演示）
-      ...(id === 'deepseek'
+      ...(st.driver === 'deepseek' || st.driver === 'dashscope'
         ? { balance: { total: '268.50', granted: '18.50', toppedUp: '250.00', currency: 'CNY' }, isAvailable: true }
-        : id === 'codex'
+        : st.driver === 'codex'
         ? { balance: { total: '-3.20', granted: '0', toppedUp: '0', currency: 'CNY' }, isAvailable: false }
-        : { level: id === 'claude' ? 'max' : 'pro', tiers: {
-            fiveHour: tier(id === 'glm-coding' ? 93 : id === 'claude' ? 38 : 62, 3.5),
-            weekly: tier(id === 'claude' ? 46 : 27, 92),
+        : { level: st.driver === 'claude' ? 'max' : 'pro', tiers: {
+            fiveHour: tier(st.driver === 'glm' ? 93 : 38, 3.5),
+            weekly: tier(st.driver === 'claude' ? 46 : 27, 92),
           } }),
     };
     if (!st.snapshot.tiers) continue;
     st.localAnchor = { resetMs: now + 3.5 * 3600000, resetsAt: stamp(now + 3.5 * 3600000) };
-    activator.state.set(id, { lastResetHandledMs: now - 1.5 * 3600000,
-      pendingReset: { ...st.localAnchor, src: 'demo' }, queuedReset: null,
-      failures: 0, attempts: 0, nextAttemptAt: 0, activating: false });
+    if (activator.providers.some(provider => provider.id === id)) {
+      activator.state.set(id, { lastResetHandledMs: now - 1.5 * 3600000,
+        pendingReset: { ...st.localAnchor, src: 'demo' }, queuedReset: null,
+        failures: 0, attempts: 0, nextAttemptAt: 0, activating: false, modelInvalid: null });
+    }
   }
 
   const metadata = id => ({ cost: { input: MODELS[id].input, output: MODELS[id].output },

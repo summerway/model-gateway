@@ -204,3 +204,21 @@ test('i18n is served from the dashboard asset allowlist with JavaScript headers'
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(await response.text(), code);
 });
+
+test('MG87: EN_TOPO_LABELS carries the topology dual-view labels (1:1 with zh defaults)', () => {
+  const { evaluate } = definitions();
+  const en = evaluate('EN_TOPO_LABELS');
+  assert.equal(en.viewGroup, 'Topology view');
+  assert.equal(en.emptyActive, 'No active traffic in the last 3 days');
+  assert.equal(en.switchAll, 'View all configuration');
+  for (const v of ['active', 'all']) {
+    assert.ok(Array.isArray(en.views[v]) && en.views[v].length === 2, `views.${v} must be [label, tip]`);
+    assert.ok(en.views[v].every((s) => typeof s === 'string' && s.length), `views.${v} copy must be non-empty`);
+  }
+  // zh 侧保持同一键集（拓扑默认文案）：拓扑双视图键 1:1 对应，防止后续加键漏英文
+  const topo = readFileSync(new URL('../src/dashboard/topology.js', import.meta.url), 'utf8');
+  const zhKeys = [...topo.matchAll(/^  (viewGroup|emptyActive|switchAll):/gm)].map((m) => m[1]);
+  assert.deepEqual(zhKeys, ['viewGroup', 'emptyActive', 'switchAll']);
+  const zhViews = [...topo.matchAll(/^    (active|all): \[/gm)].map((m) => m[1]);
+  assert.deepEqual(zhViews.sort(), ['active', 'all']);
+});

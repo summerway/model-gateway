@@ -91,7 +91,7 @@ Admin API 只能写 JSON 配置；YAML 配置先运行 `model-gateway config mig
 
 ## 采集订阅用量
 
-Claude Code、Codex 用官方订阅直连时不经过网关。在每台机器上装一个只读采集器，把本地会话里的 token 计数推到网关，看板就能按设备汇总：
+Claude Code、Codex、Antigravity CLI（Gemini 订阅）用官方订阅直连时不经过网关。在每台机器上装一个只读采集器，把本地会话里的 token 计数推到网关，看板就能按设备汇总：
 
 ```bash
 model-gateway collect install          # macOS launchd / Linux systemd 用户定时器 / Windows 计划任务，每 5 分钟一次

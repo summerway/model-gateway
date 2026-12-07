@@ -1,6 +1,6 @@
 // store.js — 用量记录（node:sqlite）+ 查询聚合。monitor 层唯一的用量存储。
 //
-// 两张表（同一个 .db 文件，零 npm 依赖）：
+// 用量表（同一个 .db 文件，零 npm 依赖）：
 //   usage_records — 逐条明细，保留 retentionDays（默认 90 天），超过 maxRecords 时淘汰最旧行；
 //   usage_daily   — 日聚合（本地日期 × kind × client × provider × model × upstreamModel × device），
 //                   长期保留，不随明细清理；热力图 / 长周期趋势读这张表。
@@ -30,6 +30,17 @@ import { sourceByPath } from './sources/index.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const CAP_CHECK_EVERY = 500; // 每 N 次写入检查一次 maxRecords 上限
+
+export const WINDOW_RESET_ADVANCE_MIN_MS = 60_000;
+export const MIN_VALID_RESET_MS = 946_684_800_000;
+export const MAX_RESET_AHEAD_MS = Object.freeze({ '5h': 48 * 3_600_000, weekly: 14 * DAY_MS, '30d': 60 * DAY_MS });
+export const MAX_RESET_PAST_MS = 30 * DAY_MS;
+
+export function isValidWindowResetMs(resetAtMs, windowKey, tsMs) {
+  return Number.isSafeInteger(resetAtMs) && Object.hasOwn(MAX_RESET_AHEAD_MS, windowKey) &&
+    Number.isFinite(tsMs) && resetAtMs > MIN_VALID_RESET_MS &&
+    resetAtMs >= tsMs - MAX_RESET_PAST_MS && resetAtMs <= tsMs + MAX_RESET_AHEAD_MS[windowKey];
+}
 
 /** client 筛选哨兵：匹配「无 client 字段」的历史行（/usage 页「未标记」选项）。 */
 export const UNMARKED_CLIENT = '__unmarked__';
@@ -85,6 +96,15 @@ CREATE TABLE IF NOT EXISTS usage_records (
   client_abort INTEGER NOT NULL DEFAULT 0, ua TEXT, event_id TEXT UNIQUE
 );
 CREATE INDEX IF NOT EXISTS usage_records_ts ON usage_records (ts_ms);
+-- 2026-12-01（P0-2/P0-3）：最近使用时间按维度组合单点定位（ORDER BY ts_ms DESC LIMIT 1 / MAX），
+-- 取代 90 天明细全表 GROUP BY
+CREATE INDEX IF NOT EXISTS usage_records_client_ts ON usage_records (client, ts_ms);
+CREATE INDEX IF NOT EXISTS usage_records_kcd_ts ON usage_records (kind, client, device, ts_ms);
+CREATE INDEX IF NOT EXISTS usage_records_dk_ts ON usage_records (device, kind, ts_ms);
+-- 时间窗聚合覆盖索引（query / queryClients 窗口趋势）：分组与筛选列全在索引里，不回表读明细行。
+-- 本机 26 万行实测 30d 聚合 187ms → 78ms（瓶颈是逐行回表，不是分组）；库体积约 +25%
+CREATE INDEX IF NOT EXISTS usage_records_window_cov ON usage_records (ts_ms, kind, provider_id, client, model, upstream_model,
+  ok, client_abort, has_usage, reported, input, output, cache_read, cache_write);
 CREATE TABLE IF NOT EXISTS usage_daily (
   day TEXT NOT NULL, kind TEXT NOT NULL, client TEXT NOT NULL, provider_id TEXT NOT NULL,
   model TEXT NOT NULL, upstream_model TEXT NOT NULL, device TEXT NOT NULL,
@@ -95,6 +115,27 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 );
 CREATE TABLE IF NOT EXISTS device_presence (
   uuid TEXT PRIMARY KEY, device TEXT, first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL, payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_window_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  window_key TEXT NOT NULL,
+  reset_at_ms INTEGER NOT NULL,
+  ts_ms INTEGER NOT NULL,
+  ok INTEGER NOT NULL DEFAULT 1,
+  meta_json TEXT,
+  UNIQUE(provider_id, event_type, window_key, reset_at_ms)
+);
+CREATE INDEX IF NOT EXISTS idx_pwe_ok_ts_provider ON provider_window_events(ts_ms, provider_id, event_type) WHERE ok = 1;
+CREATE INDEX IF NOT EXISTS idx_pwe_provider_ts ON provider_window_events(provider_id, ts_ms);
+CREATE TABLE IF NOT EXISTS provider_window_baselines (
+  provider_id TEXT NOT NULL,
+  window_key TEXT NOT NULL,
+  last_reset_at_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL,
+  pending_rebase_ms INTEGER,
+  PRIMARY KEY (provider_id, window_key)
 );
 `;
 
@@ -125,7 +166,13 @@ export class UsageLog {
     if (this.dbFile) mkdirSync(dirname(this.dbFile), { recursive: true });
     this.db = new DatabaseSync(this.dbFile ?? ':memory:');
     if (this.dbFile) this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+    // 页缓存 16MB（默认 2MB：库 ~50MB 时大查询反复重读页）
+    this.db.exec('PRAGMA cache_size = -16000;');
     this.db.exec(SCHEMA);
+    // 建表/建索引之后再把临时排序/分组放内存：首次给存量库建索引时排序缓冲不压进容器内存（上限 768MiB）
+    this.db.exec('PRAGMA temp_store = MEMORY;');
+    // 新连接推荐写法（0x10002）：对缺统计的表（含刚建的索引）补 ANALYZE，查询规划能选对索引
+    this.db.exec('PRAGMA optimize(0x10002);');
     this.stmt = {
       insert: this.db.prepare(`INSERT OR IGNORE INTO usage_records (ts_ms, ${COLS}) VALUES (?, ${COLS.split(',').map(() => '?').join(', ')})`),
       daily: this.db.prepare(`INSERT INTO usage_daily (day, kind, client, provider_id, model, upstream_model, device, records, requests, input, output, cache_read, cache_write)
@@ -137,6 +184,16 @@ export class UsageLog {
       count: this.db.prepare('SELECT COUNT(*) AS c FROM usage_records'),
       byEvent: this.db.prepare('SELECT ts_ms, kind, device, client, provider_id, model, upstream_model, has_usage, reported, input, output, cache_read, cache_write FROM usage_records WHERE event_id = ?'),
       grow: this.db.prepare('UPDATE usage_records SET has_usage = 1, reported = 1, input = ?, output = ?, cache_read = ?, cache_write = ? WHERE event_id = ?'),
+      insertWindowEvent: this.db.prepare(`INSERT OR IGNORE INTO provider_window_events
+        (provider_id, event_type, window_key, reset_at_ms, ts_ms, ok, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?)`),
+      windowBaseline: this.db.prepare(`SELECT last_reset_at_ms, updated_ms, pending_rebase_ms
+        FROM provider_window_baselines WHERE provider_id = ? AND window_key = ?`),
+      insertWindowBaseline: this.db.prepare(`INSERT INTO provider_window_baselines
+        (provider_id, window_key, last_reset_at_ms, updated_ms, pending_rebase_ms) VALUES (?, ?, ?, ?, NULL)`),
+      setWindowBaseline: this.db.prepare(`UPDATE provider_window_baselines
+        SET last_reset_at_ms = ?, updated_ms = ?, pending_rebase_ms = NULL WHERE provider_id = ? AND window_key = ?`),
+      updateWindowObservation: this.db.prepare(`UPDATE provider_window_baselines
+        SET updated_ms = ?, pending_rebase_ms = ? WHERE provider_id = ? AND window_key = ?`),
     };
     if (this.file) this.#migrateJsonl();
     this.cleanup();
@@ -239,7 +296,100 @@ export class UsageLog {
 
   #tx(fn) {
     this.db.exec('BEGIN');
-    try { fn(); this.db.exec('COMMIT'); } catch (err) { this.db.exec('ROLLBACK'); throw err; }
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) { this.db.exec('ROLLBACK'); throw err; }
+  }
+
+  observeWindowReset({ providerId, windowKey, resetAtMs, tsMs = this.now(), meta = null } = {}) {
+    const reset = Math.round(resetAtMs);
+    if (typeof providerId !== 'string' || !providerId || !Number.isInteger(tsMs) ||
+        !isValidWindowResetMs(reset, windowKey, tsMs)) {
+      return { recorded: false, rejected: 'out_of_range' };
+    }
+
+    const result = this.#tx(() => {
+      const prevRow = this.stmt.windowBaseline.get(providerId, windowKey);
+      if (!prevRow) {
+        this.stmt.insertWindowBaseline.run(providerId, windowKey, reset, tsMs);
+        return { recorded: false, baselineInitialized: true };
+      }
+
+      const updated = Number(prevRow.updated_ms);
+      if (tsMs < updated) return { recorded: false, rejected: 'out_of_order' };
+
+      const previous = Number(prevRow.last_reset_at_ms);
+      if (previous > tsMs + MAX_RESET_AHEAD_MS[windowKey]) {
+        this.stmt.setWindowBaseline.run(reset, tsMs, providerId, windowKey);
+        return { recorded: false, baselineRepaired: true };
+      }
+
+      const delta = reset - previous;
+      if (delta > WINDOW_RESET_ADVANCE_MIN_MS) {
+        const { changes } = this.stmt.insertWindowEvent.run(providerId, 'window_reset', windowKey, reset, tsMs, 1,
+          meta === null ? null : JSON.stringify(meta));
+        this.stmt.setWindowBaseline.run(reset, tsMs, providerId, windowKey);
+        return { recorded: Boolean(changes) };
+      }
+
+      if (delta < -WINDOW_RESET_ADVANCE_MIN_MS) {
+        if (prevRow.pending_rebase_ms != null && tsMs > updated &&
+            reset >= Number(prevRow.pending_rebase_ms) - WINDOW_RESET_ADVANCE_MIN_MS) {
+          this.stmt.setWindowBaseline.run(reset, tsMs, providerId, windowKey);
+          return { recorded: false, baselineRebased: true };
+        }
+        this.stmt.updateWindowObservation.run(tsMs, reset, providerId, windowKey);
+        return { recorded: false, rebasePending: true };
+      }
+
+      this.stmt.updateWindowObservation.run(tsMs, null, providerId, windowKey);
+      return { recorded: false };
+    });
+    if (result.recorded) this.revision++;
+    return result;
+  }
+
+  resetWindowBaseline(providerId) {
+    this.db.prepare('DELETE FROM provider_window_baselines WHERE provider_id = ?').run(providerId);
+  }
+
+  recordWindowEvent({ providerId, eventType, windowKey, resetAtMs, tsMs = this.now(), ok = true, meta = null } = {}) {
+    const reset = Math.round(resetAtMs);
+    if (typeof providerId !== 'string' || !providerId || !Number.isInteger(tsMs) ||
+        !Object.hasOwn(MAX_RESET_AHEAD_MS, windowKey) || !Number.isSafeInteger(reset) || reset <= 0 ||
+        (eventType !== 'activation' && eventType !== 'window_reset') ||
+        (eventType === 'window_reset' && !isValidWindowResetMs(reset, windowKey, tsMs))) return false;
+
+    const { changes } = this.stmt.insertWindowEvent.run(providerId, eventType, windowKey, reset, tsMs, ok ? 1 : 0,
+      meta === null ? null : JSON.stringify(meta));
+    if (changes) this.revision++;
+    return Boolean(changes);
+  }
+
+  queryWindowStats({ now = this.now(), providerIds = null } = {}) {
+    const today = new Date(now);
+    const week = new Date(now);
+    const month = new Date(now);
+    week.setDate(week.getDate() - (week.getDay() + 6) % 7);
+    month.setDate(1);
+    const todayStart = today.setHours(0, 0, 0, 0);
+    const weekStart = week.setHours(0, 0, 0, 0);
+    const monthStart = month.setHours(0, 0, 0, 0);
+    const ids = Array.isArray(providerIds) ? providerIds : [];
+    const filter = ids.length ? ` AND provider_id IN (${ids.map(() => '?').join(', ')})` : '';
+    const rows = this.db.prepare(`SELECT provider_id,
+      COUNT(*) FILTER (WHERE event_type = 'activation' AND ts_ms >= ?) AS todayActivations,
+      COUNT(*) FILTER (WHERE event_type = 'activation' AND ts_ms >= ?) AS weekActivations,
+      COUNT(*) FILTER (WHERE event_type = 'activation' AND ts_ms >= ?) AS monthActivations,
+      COUNT(*) FILTER (WHERE event_type = 'window_reset' AND ts_ms >= ?) AS todayResets,
+      COUNT(*) FILTER (WHERE event_type = 'window_reset' AND ts_ms >= ?) AS weekResets,
+      COUNT(*) FILTER (WHERE event_type = 'window_reset' AND ts_ms >= ?) AS monthResets
+      FROM provider_window_events INDEXED BY idx_pwe_ok_ts_provider WHERE ok = 1 AND ts_ms >= ? AND ts_ms <= ?${filter}
+      GROUP BY provider_id`).all(todayStart, weekStart, monthStart, todayStart, weekStart, monthStart,
+      Math.min(todayStart, weekStart, monthStart), now, ...ids);
+    return Object.fromEntries(rows.map(({ provider_id, ...stats }) => [provider_id, stats]));
   }
 
   /** 超出 maxRecords → 按时间淘汰最旧明细（日聚合不受影响）。 */
@@ -283,7 +433,7 @@ export class UsageLog {
   cleanup() {
     const cutoff = this.now() - this.retentionMs;
     const { changes } = this.db.prepare('DELETE FROM usage_records WHERE ts_ms < ?').run(cutoff);
-    if (changes) this.revision++;
+    if (changes) { this.revision++; this.db.exec('PRAGMA optimize;'); }
     return Number(changes);
   }
 
@@ -318,7 +468,14 @@ export class UsageLog {
    *                    client 传 UNMARKED_CLIENT 哨兵 → 匹配无 client 的历史行；
    *                    kind 'served' | 'observed' → 只看一类；
    *                    status='abort' → 仅 logs 池过滤出客户端中断行（totals/buckets 口径不变）。
+   *                    priceOf 须对 usage 可加（线性）：聚合在 SQL 里按（时间槽 × 模型 × 状态）分组求和，
+   *                    priceOf 收到的是分组合成记录 { kind, model, upstreamModel, usage:分组求和, records }，
+   *                    返回值计入 cost，costKnown 按分组行数累加；logs 明细仍逐条调用。
    * @returns { totals, buckets, logs, models } — buckets 含 from→to 全量空桶（图表连续轴）。
+   *
+   * 2026-12-01：聚合下推到 SQL（docs/plan/2026-12-01-dashboard-load-perf.md P0-1）——JS 侧对象数
+   * 与窗口明细行数无关（旧实现逐行物化，NAS 上 7d 窗口 13 万行 17s+、内存 +350MiB）。
+   * cost 口径：分组求和后计价、最终 round6（旧实现逐行 round6 再累加），与 usage_daily 系页面一致。
    */
   query(q = {}) {
     const { provider = null, model = null, client = null, kind = null, status = null } = q;
@@ -334,45 +491,59 @@ export class UsageLog {
     if (model) { where += ' AND model = ?'; params.push(model); }
     if (kind === 'served' || kind === 'observed') { where += ' AND kind = ?'; params.push(kind); }
     where += this.#clientClause(client, params);
-    const recs = this.#rows(where, params);
+
+    const slotMs = slotMsFor(from, to);
+    const groups = this.db.prepare(`SELECT ts_ms / ${slotMs} AS slot, kind, model, upstream_model, ok, client_abort, has_usage, reported,
+        COUNT(*) AS n, SUM(input) AS input, SUM(output) AS output, SUM(cache_read) AS cache_read, SUM(cache_write) AS cache_write,
+        MIN(ts_ms) AS first_ms
+      FROM usage_records WHERE ${where}
+      GROUP BY slot, kind, model, upstream_model, ok, client_abort, has_usage, reported`).all(...params);
 
     const totals = {
       requests: 0, ok: 0, failed: 0, clientAborts: 0, unreported: 0,
       input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tokens: 0, cost: 0, costKnown: 0,
     };
     const bucketMap = new Map(); // bucketStartTs → sums
-    const models = new Set();
-    for (const r of recs) {
+    const modelFirst = new Map(); // 展示模型 → 窗口内首次出现时间（保持旧实现「按出现先后」的顺序）
+    for (const g of groups) {
+      const cnt = Number(g.n);
       // observed 只有 token 计数：不计请求数、成功率；客户端中断单列，不计失败
-      const observed = r.kind === 'observed';
-      if (observed) totals.subscriptionRecords = (totals.subscriptionRecords ?? 0) + 1;
-      else totals.requests++;
-      if (!observed && r.ok) totals.ok++;
-      else if (!observed && r.clientAbort === true) totals.clientAborts++;
-      else if (!observed) totals.failed++;
-      const u = r.usage;
-      if (r.ok && (!u || !r.reported)) totals.unreported++; // 只描述成功请求里上游没报 usage 的部分
-      if (u && r.reported) {
+      const observed = g.kind === 'observed';
+      const ok = g.ok === 1;
+      if (observed) totals.subscriptionRecords = (totals.subscriptionRecords ?? 0) + cnt;
+      else totals.requests += cnt;
+      if (!observed && ok) totals.ok += cnt;
+      else if (!observed && g.client_abort === 1) totals.clientAborts += cnt;
+      else if (!observed) totals.failed += cnt;
+      const hasUsage = g.has_usage === 1;
+      const reported = g.reported === 1;
+      if (ok && (!hasUsage || !reported)) totals.unreported += cnt; // 只描述成功请求里上游没报 usage 的部分
+      const u = hasUsage
+        ? { input: Number(g.input), output: Number(g.output), cacheRead: Number(g.cache_read), cacheWrite: Number(g.cache_write) }
+        : null;
+      if (u && reported) {
         totals.input += u.input;
         totals.output += u.output;
         totals.cacheRead += u.cacheRead;
         totals.cacheWrite += u.cacheWrite;
       }
-      models.add(r.upstreamModel ?? r.model);
-      const c = priceOf(r);
+      const shown = g.upstream_model ?? g.model;
+      const firstMs = Number(g.first_ms);
+      if (!modelFirst.has(shown) || firstMs < modelFirst.get(shown)) modelFirst.set(shown, firstMs);
+      const c = u ? priceOf({ kind: g.kind, model: g.model, upstreamModel: g.upstream_model, usage: u, reported, records: cnt }) : null;
       if (typeof c === 'number') {
         totals.cost += c;
-        totals.costKnown++;
+        totals.costKnown += cnt;
       }
-      const b = bucketStart(Date.parse(r.ts), unit);
+      const b = bucketStart(Number(g.slot) * slotMs, unit);
       let agg = bucketMap.get(b);
       if (!agg) {
         agg = { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
         bucketMap.set(b, agg);
       }
       if (observed) agg.usageOnly = true;
-      else agg.requests++;
-      if (u && r.reported) {
+      else agg.requests += cnt;
+      if (u && reported) {
         agg.input += u.input;
         agg.output += u.output;
         agg.cacheRead += u.cacheRead;
@@ -400,10 +571,25 @@ export class UsageLog {
       });
     }
 
-    // status=abort 只影响明细池（页面上「仅看中断」）：聚合口径与图表不变，徽标/汇总仍按全量算
-    const logPool = status === 'abort' ? recs.filter((r) => r.clientAbort === true) : recs;
-    const logs = logPool.slice(-logLimit).reverse().map((r) => ({ ...r, cost: priceOf(r) }));
-    return { totals, buckets, logs, models: [...models] };
+    // status=abort 只影响明细池（页面上「仅看中断」）：聚合口径与图表不变，徽标/汇总仍按全量算。
+    // 明细只取最新 logLimit 条（ts_ms 索引倒序 + LIMIT），新的在前。
+    const logWhere = status === 'abort' ? `${where} AND client_abort = 1` : where;
+    const logs = logLimit > 0
+      ? this.db.prepare(`SELECT ${COLS} FROM usage_records WHERE ${logWhere} ORDER BY ts_ms DESC, id DESC LIMIT ?`)
+        .all(...params, logLimit).map(toRec).map((r) => ({ ...r, cost: priceOf(r) }))
+      : [];
+    const models = [...modelFirst.entries()].sort((a, b) => a[1] - b[1]).map(([m]) => m);
+    return { totals, buckets, logs, models };
+  }
+
+  /** client 最近一条明细的 ts（ts_ms ≥ since；可叠加 provider/model 筛选）。client 为 null/'' 时
+   *  分别按 IS NULL 与 = '' 各取一次再比较——两次都是 (client, ts_ms) 索引倒序单点定位。 */
+  #lastTsOfClient(client, since, filter, filterParams) {
+    const one = (cond, args) => this.db.prepare(`SELECT ts, ts_ms FROM usage_records
+      WHERE ${cond} AND ts_ms >= ?${filter} ORDER BY ts_ms DESC LIMIT 1`).get(...args, since, ...filterParams);
+    const rows = client ? [one('client = ?', [client])] : [one('client IS NULL', []), one("client = ''", [])];
+    const best = rows.filter(Boolean).sort((a, b) => Number(b.ts_ms) - Number(a.ts_ms))[0];
+    return best ? best.ts : null;
   }
 
   /**
@@ -414,23 +600,24 @@ export class UsageLog {
    * @returns { client, lastSeen, today:{requests,tokens}, total:{requests,tokens},
    *            totalAll:{requests,tokens}, buckets:[{t,requests,tokens}] }[]
    *          按 total.tokens 降序；历史空 client 行的 client 为 null。
+   *
+   * 2026-12-01（P0-2）：totalAll / today 改读 usage_daily（日聚合，行数与明细无关；tokens 同为
+   * reported 口径）；totalAll 起点为保留期起点所在的本地日（比毫秒级 cutoff 最多多算半天，只用于
+   * 下拉稳定）；lastSeen 按 client 走 (client, ts_ms) 索引单点定位；窗口趋势在 SQL 里按时间槽分组。
    */
   queryClients(q = {}) {
     const { provider = null, model = null } = q;
     const from = q.from instanceof Date ? q.from.getTime() : Date.parse(q.from);
     const to = q.to instanceof Date ? q.to.getTime() : Date.parse(q.to);
     const unit = q.unit === 'day' ? 'day' : 'hour';
-    const todayStart = bucketStart(this.now(), 'day');
-    const cutoff = this.now() - this.retentionMs;
+    const now = this.now();
+    const today = localDay(now);
+    const cutoff = now - this.retentionMs;
 
     const params = [];
     let filter = '';
     filter += this.#providerClause(provider, params);
     if (model) { filter += ' AND model = ?'; params.push(model); }
-    const tokensExpr = 'CASE WHEN has_usage = 1 AND reported = 1 THEN input + output + cache_read + cache_write ELSE 0 END';
-    const span = (since) => this.db.prepare(`SELECT client, SUM(kind = 'served') AS requests, SUM(${tokensExpr}) AS tokens,
-        MAX(kind = 'observed') AS usageOnly, MAX(ts_ms) AS lastMs, ts
-      FROM usage_records WHERE ts_ms >= ?${filter} GROUP BY client`).all(since, ...params);
 
     const byClient = new Map(); // client(null=未标记) → 汇总
     const entry = (client) => {
@@ -442,31 +629,41 @@ export class UsageLog {
       }
       return c;
     };
-    for (const row of span(cutoff)) {
+    const dayTok = 'input + output + cache_read + cache_write';
+    const dailyRows = this.db.prepare(`SELECT client, SUM(requests) AS requests, SUM(${dayTok}) AS tokens,
+        MAX(kind = 'observed') AS usageOnly,
+        SUM(CASE WHEN day = ? THEN requests ELSE 0 END) AS today_requests,
+        SUM(CASE WHEN day = ? THEN ${dayTok} ELSE 0 END) AS today_tokens
+      FROM usage_daily WHERE day >= ?${filter} GROUP BY client`).all(today, today, localDay(cutoff), ...params);
+    for (const row of dailyRows) {
       const c = entry(row.client);
       c.totalAll.requests += Number(row.requests);
       c.totalAll.tokens += Number(row.tokens);
-      c.lastSeen = row.ts; // SQLite：MAX() 聚合行的裸列取自同一行
+      c.today.requests += Number(row.today_requests);
+      c.today.tokens += Number(row.today_tokens);
       if (row.usageOnly) { c.totalAll.usageOnly = true; c.total.usageOnly = true; c.today.usageOnly = true; }
     }
-    for (const row of span(todayStart)) {
-      const c = entry(row.client);
-      c.today.requests += Number(row.requests);
-      c.today.tokens += Number(row.tokens);
-    }
-    const windowRows = this.db.prepare(`SELECT client, ts_ms, kind = 'served' AS request, ${tokensExpr} AS tokens
-      FROM usage_records WHERE ts_ms >= ? AND ts_ms < ?${filter}`).all(from, to, ...params);
+
+    const tokensExpr = 'CASE WHEN has_usage = 1 AND reported = 1 THEN input + output + cache_read + cache_write ELSE 0 END';
+    const slotMs = slotMsFor(from, to);
+    const windowRows = this.db.prepare(`SELECT client, ts_ms / ${slotMs} AS slot, SUM(kind = 'served') AS requests, SUM(${tokensExpr}) AS tokens
+      FROM usage_records WHERE ts_ms >= ? AND ts_ms < ?${filter} GROUP BY client, slot`).all(from, to, ...params);
     for (const row of windowRows) {
       const c = entry(row.client);
-      const request = Number(row.request), tokens = Number(row.tokens);
+      const request = Number(row.requests), tokens = Number(row.tokens);
       c.total.requests += request;
       c.total.tokens += tokens;
-      const b = bucketStart(Number(row.ts_ms), unit);
+      const b = bucketStart(Number(row.slot) * slotMs, unit);
       let agg = c.buckets.get(b);
       if (!agg) { agg = { requests: 0, tokens: 0 }; c.buckets.set(b, agg); }
       agg.requests += request;
-      if (!request) agg.usageOnly = true;
       agg.tokens += tokens;
+    }
+    // 与旧口径一致：只列保留期内明细里仍有行的来源——日聚合里有、明细已被 maxRecords 淘汰或只落在
+    // cutoff 所在日 00:00~cutoff 之间的来源（lastSeen 查不到）不列出
+    for (const [client, c] of byClient) {
+      c.lastSeen = this.#lastTsOfClient(client, cutoff, filter, params);
+      if (c.lastSeen === null) byClient.delete(client);
     }
 
     // 全量空桶补齐（与 query() 同口径，图表连续轴）
@@ -486,6 +683,27 @@ export class UsageLog {
         }),
       }))
       .sort((a, b) => b.total.tokens - a.total.tokens || b.total.requests - a.total.requests);
+  }
+
+  /**
+   * 应用密钥页用的轻量来源视图：保留期内每个 client 的今日请求/token（usage_daily）+ 最近一条明细时间。
+   * 不算窗口趋势与全期累计（/internal/keys 用不到）。client 为 null = 历史未标记。
+   * @returns {{ client, lastSeen, today:{requests,tokens} }[]}
+   */
+  clientsToday() {
+    const now = this.now();
+    const cutoff = now - this.retentionMs;
+    const today = localDay(now);
+    const rows = this.db.prepare(`SELECT client,
+        SUM(CASE WHEN day = ? THEN requests ELSE 0 END) AS requests,
+        SUM(CASE WHEN day = ? THEN input + output + cache_read + cache_write ELSE 0 END) AS tokens,
+        MAX(kind = 'observed') AS usageOnly
+      FROM usage_daily WHERE day >= ? GROUP BY client`).all(today, today, localDay(cutoff));
+    return rows.map((r) => ({
+      client: r.client || null,
+      lastSeen: this.#lastTsOfClient(r.client || null, cutoff, '', []),
+      today: { requests: Number(r.requests), tokens: Number(r.tokens), ...(r.usageOnly ? { usageOnly: true } : {}) },
+    })).filter((c) => c.lastSeen !== null); // 同 queryClients：明细已无行的来源不列出
   }
 
   /**
@@ -512,16 +730,37 @@ export class UsageLog {
   }
 
   /**
+   * 某 observed 来源近 days 天实际用过的模型（按 tokens 降序，日聚合表，只读）——
+   * 供无配置模型清单的订阅监控位（gemini）展示模型节点。
+   * @returns {string[]}
+   */
+  observedModels({ client, days = 30, now = Date.now() } = {}) {
+    return this.db.prepare(`SELECT model, SUM(input + output + cache_read + cache_write) AS tok FROM usage_daily
+      WHERE kind = 'observed' AND client = ? AND day >= ? AND model != '' GROUP BY model ORDER BY tok DESC, model`)
+      .all(client, localDay(now - (days - 1) * 864e5)).map((r) => r.model);
+  }
+
+  /**
    * 采集设备状态：/internal/usage/devices 设备条 —— 每 device × kind 最近一条记录的时间
    * 与近 7 天记录数（usage_records，只读；明细保留期内可见）。
    * @returns {{ device, kind, lastSeen, records7d }[]} 按 lastSeen 降序；
    *          lastSeen 为最近一条记录的 ts（ISO 字符串）。
    */
   queryDevices() {
-    return this.db.prepare(`SELECT device, kind, ts, MAX(ts_ms) AS lastMs, SUM(ts_ms >= ?) AS records7d
-      FROM usage_records GROUP BY device, kind ORDER BY lastMs DESC`)
-      .all(this.now() - 7 * DAY_MS)
-      .map((r) => ({ device: r.device, kind: r.kind, lastSeen: r.ts, records7d: Number(r.records7d) }));
+    // 2026-12-01（P0-3）：组合集取自 usage_daily（保留期内），每组走 (device, kind, ts_ms) 索引
+    // 单点取最近一条 + 范围计数，不再对明细全表 GROUP BY；明细已被淘汰的组合不列出（同旧口径）
+    const now = this.now();
+    const since7d = now - 7 * DAY_MS;
+    const last = this.db.prepare('SELECT ts, ts_ms FROM usage_records WHERE device = ? AND kind = ? ORDER BY ts_ms DESC LIMIT 1');
+    const count = this.db.prepare('SELECT COUNT(*) AS c FROM usage_records WHERE device = ? AND kind = ? AND ts_ms >= ?');
+    return this.db.prepare('SELECT DISTINCT device, kind FROM usage_daily WHERE day >= ?').all(localDay(now - this.retentionMs))
+      .map(({ device, kind }) => {
+        const row = last.get(device, kind);
+        return row ? { device, kind, lastSeen: row.ts, lastMs: Number(row.ts_ms), records7d: Number(count.get(device, kind, since7d).c) } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.lastMs - a.lastMs)
+      .map(({ lastMs, ...r }) => r);
   }
 
   /**
@@ -635,8 +874,18 @@ export class UsageLog {
 
   /** served 最近使用时间按 client × device（密钥页 agent × 设备 key 各自的「最近使用」）。 */
   lastServedByClientDevice() {
-    return this.db.prepare(`SELECT client, device, MAX(ts_ms) AS ms FROM usage_records WHERE kind = 'served' GROUP BY client, device`)
-      .all().map((r) => ({ client: r.client, device: r.device, lastSeen: new Date(Number(r.ms)).toISOString() }));
+    // 2026-12-01（P0-3）：组合集取自 usage_daily（空 client 存 ''，明细里可能是 NULL 或 ''），
+    // 每组走 (kind, client, device, ts_ms) 索引取 MAX，不再对明细全表 GROUP BY
+    const maxOf = (cond, args) => this.db.prepare(`SELECT MAX(ts_ms) AS ms FROM usage_records WHERE kind = 'served' AND ${cond} AND device = ?`).get(...args).ms;
+    const out = [];
+    for (const { client, device } of this.db.prepare("SELECT DISTINCT client, device FROM usage_daily WHERE kind = 'served' AND day >= ?")
+      .all(localDay(this.now() - this.retentionMs))) {
+      const hits = client
+        ? [[client, maxOf('client = ?', [client, device])]]
+        : [[null, maxOf('client IS NULL', [device])], ['', maxOf("client = ''", [device])]];
+      for (const [c, ms] of hits) if (ms != null) out.push({ client: c, device, lastSeen: new Date(Number(ms)).toISOString() });
+    }
+    return out;
   }
 
   get size() {
@@ -649,6 +898,7 @@ export class UsageLog {
   }
 
   close() {
+    try { this.db.exec('PRAGMA optimize;'); } catch { /* 关闭前顺手更新统计，失败不影响关闭 */ }
     this.db.close();
   }
 }
@@ -675,6 +925,13 @@ function toRec(row) {
   if (row.ua) rec.ua = row.ua;
   if (row.event_id) rec.eventId = row.event_id;
   return rec;
+}
+
+/** SQL 分组时间槽：窗口两端的本地时区偏移都是整小时 → 1h 槽（本地整点与 UTC 整点重合）；
+ *  否则 15min 槽（UTC+5:30 / +5:45 等），槽起点再经 bucketStart 折进本地小时 / 本地日桶。 */
+function slotMsFor(from, to) {
+  const whole = (t) => new Date(t).getTimezoneOffset() % 60 === 0;
+  return whole(from) && whole(to) ? 3_600_000 : 900_000;
 }
 
 /** 桶起点（本地时区）：hour → 整点；day → 当日 00:00。 */

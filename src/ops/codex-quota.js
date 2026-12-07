@@ -14,6 +14,19 @@ const WHAM_BASE = 'https://chatgpt.com';
 /** 用量监控页基址（quota-probe 快照的 quotaBase 用）。 */
 export const codexQuotaBase = () => WHAM_BASE;
 
+export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
+  const value = typeof headerValue === 'string' ? headerValue.trim() : '';
+  if (!value) return null;
+  if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) {
+    const delayMs = Number(value) * 1000;
+    return Number.isFinite(delayMs) ? Math.max(0, Math.ceil(delayMs)) : null;
+  }
+  const gmtDate = /^(?:[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4}|[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2}) \d{2}:\d{2}:\d{2} GMT$/i;
+  const asctimeDate = /^[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/;
+  const dateMs = gmtDate.test(value) ? Date.parse(value) : asctimeDate.test(value) ? Date.parse(`${value} GMT`) : NaN;
+  return Number.isFinite(dateMs) ? Math.max(0, dateMs - nowMs) : null;
+}
+
 function windowLabel(seconds) {
   if (seconds === 18000) return '5 小时窗口';
   if (seconds === 604800) return '本周额度';
@@ -65,7 +78,7 @@ export async function probeCodexUsage(opts) {
 }
 
 /** Probe one codex provider's usage. Never throws — returns {ok:false,error}. */
-export async function probeCodexUsageOnce({ getAccessToken, accountId, baseUrl, fetch: fetchFn = globalThis.fetch, timeoutMs = 15000 }) {
+export async function probeCodexUsageOnce({ getAccessToken, accountId, baseUrl, fetch: fetchFn = globalThis.fetch, timeoutMs = 15000, now = Date.now }) {
   const token = await getAccessToken(); // TokenManager: auto-refresh + single-flight
   const origin = (() => {
     try {
@@ -86,6 +99,10 @@ export async function probeCodexUsageOnce({ getAccessToken, accountId, baseUrl, 
     if (accountId) headers['ChatGPT-Account-Id'] = accountId;
     const resp = await fetchFn(url, { headers, signal: controller.signal });
     const status = resp.status;
+    if (status === 429) {
+      const retryAfterMs = parseRetryAfterMs(resp.headers?.get?.('retry-after'), now());
+      return { ok: false, tiers: {}, error: 'API error (HTTP 429)', status, ...(retryAfterMs != null ? { retryAfterMs } : {}) };
+    }
     if (status === 401 || status === 403) {
       return { ok: false, tiers: {}, error: `auth failed (HTTP ${status})`, status };
     }

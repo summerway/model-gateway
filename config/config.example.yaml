@@ -96,8 +96,11 @@ providers:
   #     （避免每请求重发已识别图与整轮改写）。
   - id: glm-primary
     displayName: 智谱 1
-    type: glm            # type: glm 触发官方额度探测与窗口激活
+    driver: glm          # GLM 额度探测与窗口激活
     badge: Coding Plan · Max
+    activation:
+      # 可选：model: auto 自动选型；fallbackModel: glm-5.3-flash 指定备选模型。
+      model: glm-5.3-flash
     baseUrl: https://open.bigmodel.cn/api/coding/paas/v4/chat/completions
     # 可选：原生 Anthropic Messages 端点根（Claude Code 等客户端经 /v1/messages 流式+工具透传）
     anthropicBaseUrl: https://open.bigmodel.cn/api/anthropic
@@ -117,8 +120,10 @@ providers:
 
   - id: glm-backup
     displayName: 智谱 2
-    type: glm
+    driver: glm
     badge: Coding Plan · Max
+    activation:
+      model: glm-5.3-flash
     baseUrl: https://open.bigmodel.cn/api/coding/paas/v4/chat/completions
     # 可选：原生 Anthropic Messages 端点根（Claude Code 等客户端经 /v1/messages 流式+工具透传）
     anthropicBaseUrl: https://open.bigmodel.cn/api/anthropic
@@ -132,7 +137,7 @@ providers:
 
   - id: deepseek
     displayName: DeepSeek
-    type: openai         # type: openai = 通用 OpenAI 兼容（无额度探测）
+    driver: deepseek
     badge: API · 按量付费
     baseUrl: https://api.deepseek.com/v1/chat/completions
     apiKeyRef: env:DEEPSEEK_API_KEY
@@ -146,10 +151,12 @@ providers:
           - image
       - deepseek-v4-pro
 
-  - id: codex            # type: codex = GPT (ChatGPT OAuth)；凭据在 config/secrets/codex.json
+  - id: codex            # GPT (ChatGPT OAuth)；凭据在 config/secrets/codex.json
     displayName: OpenAI
-    type: codex          # 导入：scripts/import-from-pi.sh；token 自动刷新/401 自愈见 docs/codex.md
+    driver: codex        # 导入：scripts/import-from-pi.sh；token 自动刷新/401 自愈见 docs/codex.md
     badge: ChatGPT Plus
+    activation:
+      model: gpt-6-luna
     originator: pi       # 上游遥测标识，对齐 pi 原生流量指纹（省略则用默认 model-gateway）
     models:              # baseUrl 可选覆盖 backend（默认 https://chatgpt.com/backend-api）
       - id: gpt-6-sol
@@ -170,18 +177,41 @@ providers:
 # - 不进路由 catalog：claude 模型不可经 /v1/chat/completions 寻址；
 #   本节只提供额度探测（dashboard 卡片）、5h 窗口激活、Claude Code 会话用量同步。
 # - 零密钥：credentialFile 只读挂载 .credentials.json，代码/配置/仓库均无真实凭据。
-# claude:
-#   enabled: true
-#   credentialFile: /app/claude-config/.credentials.json  # 容器内路径（compose 只读挂载）
-#   sessionDir: /app/claude-config/projects                # Claude Code 会话 jsonl 根目录
-#   displayName: Claude                                    # dashboard 卡片名（可选）
-#   badge: Pro                                             # 卡片徽标（可选）
-#   models:                                               # 展示位模型（可选）：dashboard 卡片展开
-#     - claude-opus-5-5                                    # + /v1/models routable:false 露出；
-#     - claude-sonnet-5-5                                  # 无调用链，不影响路由。列表同时是
-#     - claude-haiku-5-5                                   # model-guard 部署基线：新系列/升级
-#                                                          # 建议（如 fable）进 Inbox，人工确认后
-#                                                          # 只改本节展示位
+#   - id: claude
+#     driver: claude
+#     credentialFile: /app/claude-config/.credentials.json  # 容器内路径（compose 只读挂载）
+#     sessionDir: /app/claude-config/projects               # Claude Code 会话 jsonl 根目录
+#     displayName: Claude
+#     plan: Pro
+#     activation:
+#       model: claude-haiku-5-5
+#       cliTimeoutSec: 180  # 真 CLI 执行器超时（冷启动含插件装载）
+#     models:               # 展示位（routable:false）及 model-guard 部署基线
+#       - claude-opus-5-5
+#       - claude-sonnet-5-5
+#       - claude-haiku-5-5
+
+# Gemini（Antigravity 订阅）依赖 observedUsage；plan 填实际订阅档位。
+#   - id: gemini
+#     driver: gemini
+#     displayName: Gemini
+#     plan: Ultra
+#     activation:
+#       model: gemini-4-hydrogen-low  # 取自 agy models（CLI 专属命名）
+#       cliTimeoutSec: 90            # Mac 采集器执行 agy print 模式
+
+# 文本向量（可选）：POST /v1/embeddings → 阿里百炼 DashScope。未配置则路由 404。
+# 上游优先原生接口（支持 text_type）；网络错误/5xx 降级兼容模式，自动分批。
+  - id: dashscope
+    driver: dashscope
+    apiKeyRef: env:DASHSCOPE_API_KEY
+    workspaceIdRef: env:DASHSCOPE_WORKSPACE_ID
+    region: cn-beijing
+    models:
+      - text-embedding-v4
+    endpoints:
+      embeddings:
+        defaultDimensions: 1024
 
 # 设备 / agent / 端点注册表（可选）：只读 skills 仓 distribution.json（v2：agents / devices / endpoints）。
 # endpoint id 与 gateway.keys[].app 对应，keys[].device 与 devices 的 id 对应；不一致记
@@ -214,20 +244,12 @@ providers:
 #       device: mac
 #       providerId: codex-local # 对应面板 Codex 订阅；需启用 observedUsage 或 Codex provider
 #       collectorId: mac-sync
+#     - app: antigravity-cli
+#       device: mac
+#       providerId: gemini   # Gemini 订阅（Antigravity CLI）直连；需启用 observedUsage
+#       collectorId: mac-sync
 
 # 后台任务
-# 文本向量（可选）：POST /v1/embeddings → 阿里百炼 DashScope。未配置则路由 404。
-# 上游优先原生接口（支持扩展字段 text_type: query|document），网络错误/5xx 降级兼容模式。
-# 单次最多 10 条，网关自动分批顺序请求。
-embeddings:
-  type: dashscope
-  apiKeyRef: env:DASHSCOPE_API_KEY
-  workspaceIdRef: env:DASHSCOPE_WORKSPACE_ID   # 百炼「业务空间详情」页
-  region: cn-beijing
-  models:
-    - text-embedding-v4
-  defaultDimensions: 1024
-
 jobs:
   # 后台用量探测：GLM / DeepSeek 余额 / Codex wham/usage
   probe:
@@ -249,11 +271,7 @@ jobs:
   #    窗口开启，背靠背锚定才有最大吞吐（与 GLM 同理）。
   activate:
     enabled: true
-    model: glm-5.3-flash   # GLM 激活用模型（目录中可用最小/最便宜模型）
-    codexModel: gpt-6-luna  # Codex(ChatGPT) 激活用模型；不配置则 Codex 不激活
-    claudeModel: claude-haiku-5-5  # Claude 订阅激活用模型；不配置则 claude 不激活
     claudeRunner: host-cli  # claude 激活执行方式（唯一支持值；直发已被指纹门控证死）
-    claudeCliTimeoutSec: 180  # 真 CLI 执行器超时（冷启动含插件装载）
     delaySec: 60            # 重置后窗口内的检查间隔兼延迟上限
     skipWhenExhausted: true  # 周/月额度用完 → 跳过激活（不发请求、不告警），重置后自动恢复
     maxTokens: 200
@@ -309,6 +327,7 @@ modelInbox:
 # dashboard:
 #   accessKeyRef: env:DASHBOARD_ACCESS_KEY
 #   public: false
+#   public: private   # 免登录只对内网/WireGuard 来源（按 X-Real-IP 判定）
 
 # Mac 采集器推送的订阅用量接收（Codex + Claude Code，POST /internal/usage/observed）；
 # 此 key 不提供模型调用或配置管理权限。旧名 codexUsage 仍然有效。

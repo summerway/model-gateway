@@ -77,7 +77,7 @@ test('接收端 /internal/usage/observed：claude-code 来源、device、鉴权�
   t.after(() => delete process.env.TEST_OBS_KEY);
   const cfg = validateConfig({
     gateway: { keys: ['k'] },
-    providers: [{ id: 'p', type: 'openai', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:K', models: ['m'] }],
+    providers: [{ id: 'p', driver: 'openai', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:K', models: ['m'] }],
     jobs: { activate: { enabled: false } },
     observedUsage: { enabled: true, apiKeyRef: 'env:TEST_OBS_KEY' },
   });

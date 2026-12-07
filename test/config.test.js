@@ -12,23 +12,33 @@ const VALID = {
   providers: [
     {
       id: 'glm',
-      type: 'glm',
+      driver: 'glm',
       baseUrl: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
       apiKeyRef: 'env:GLM_KEY',
       models: ['glm-5.3'],
+      activation: { model: 'glm-5.3-flash' },
     },
   ],
-  jobs: { activate: { model: 'glm-5.3-flash' } },
+  jobs: { activate: {} },
+};
+
+const claude = { id: 'claude', driver: 'claude', credentialFile: '/credentials.json', sessionDir: '/sessions' };
+const gemini = { id: 'gemini', driver: 'gemini' };
+const codex = { id: 'codex', driver: 'codex', models: ['gpt-6-luna'] };
+const dashscope = {
+  id: 'dashscope', driver: 'dashscope', apiKeyRef: 'env:DASHSCOPE_KEY', workspaceIdRef: 'env:DASHSCOPE_WORKSPACE',
+  models: ['text-embedding-v4'],
 };
 
 test('validateConfig accepts a minimal valid config and applies defaults', () => {
   const cfg = validateConfig(structuredClone(VALID));
   assert.equal(cfg.gateway.host, '0.0.0.0');
   assert.equal(cfg.gateway.port, 8080);
-  assert.equal(cfg.jobs.probe.intervalSec, 300);
-  assert.equal(cfg.jobs.probe.cacheTtlSec, 300);
+  assert.equal(cfg.jobs.probe.intervalSec, 180);
+  assert.equal(cfg.jobs.probe.cacheTtlSec, 180);
   assert.equal(cfg.jobs.probe.backoffStartSec, 60);
-  assert.equal(cfg.jobs.probe.backoffMaxSec, 3600);
+  assert.equal(cfg.jobs.probe.backoffMaxSec, 300);
+  assert.equal(cfg.jobs.probe.authBackoffSec, 900);
   assert.equal(cfg.jobs.activate.delaySec, 60);
   assert.equal(cfg.jobs.activate.maxTokens, 1);
   assert.equal(cfg.jobs.activate.model, 'glm-5.3-flash');
@@ -82,127 +92,183 @@ test('topology rejects duplicate memberships and invalid provider or collector r
   }
 });
 
-test('validateConfig: activate.codexModel/prompt/giveUpAfterSec passthrough (2026-09-25 regression: codexModel 被白名单丢弃)', () => {
+test('unified providers project legacy runtime sections without changing raw order or routing monitors', () => {
   const raw = structuredClone(VALID);
-  raw.jobs.activate.codexModel = 'gpt-6-luna';
-  raw.jobs.activate.giveUpAfterSec = 900;
-  raw.jobs.activate.prompt = 'say ok';
+  raw.providers.unshift({ ...gemini, plan: ' Ultra ', activation: { model: 'gemini-cli', cliTimeoutSec: 75 } });
+  raw.providers.push(
+    { ...claude, displayName: 'Claude', badge: 'Max', plan: 'Max', models: ['claude-haiku-5-5'],
+      activation: { model: 'claude-haiku-5-5', cliTimeoutSec: 240, tokenRefreshMarginSec: 0 } },
+    { ...codex, activation: { model: 'gpt-6-luna' }, endpoints: { images: { model: 'gpt-image-2', size: 'auto' } },
+      addons: { resetForecast: { enabled: false, intervalSec: 300 } } },
+    { ...dashscope, endpoints: { embeddings: { defaultDimensions: 1024, batchSize: 10 } },
+      quota: { balanceAccessKeyIdRef: 'env:BSS_ID', balanceAccessKeySecretRef: 'env:BSS_SECRET' } },
+    { ...VALID.providers[0], id: 'deepseek', driver: 'deepseek', models: ['deepseek-v4-pro'],
+      baseUrl: 'https://api.deepseek.com/chat/completions' },
+  );
+  raw.topology = { directConnections: [{ app: 'gemini-cli', device: 'mac', providerId: 'gemini' }] };
+  raw.modelMeta = { 'claude-haiku-5-5': { name: 'Claude Haiku' }, 'text-embedding-v4': { name: 'Embedding' } };
+  Object.assign(raw.jobs.activate, { prompt: 'say ok', giveUpAfterSec: 800, claudeRunner: 'host-cli' });
+  const before = structuredClone(raw);
   const cfg = validateConfig(raw);
-  assert.equal(cfg.jobs.activate.codexModel, 'gpt-6-luna');
-  assert.equal(cfg.jobs.activate.giveUpAfterSec, 900);
-  assert.equal(cfg.jobs.activate.prompt, 'say ok');
-});
-
-test('validateConfig: activate.codexModel 缺省 → null；prompt 缺省不覆盖（键不存在）', () => {
-  const cfg = validateConfig(structuredClone(VALID));
-  assert.equal(cfg.jobs.activate.codexModel, null);
-  assert.equal(cfg.jobs.activate.giveUpAfterSec, 900);
-  assert.ok(!('prompt' in cfg.jobs.activate), 'prompt key must be absent so activator default survives');
-});
-
-test('validateConfig: activate.codexModel 非字符串拒绝', () => {
-  const raw = structuredClone(VALID);
-  raw.jobs.activate.codexModel = 42;
-  assert.throws(() => validateConfig(raw), ConfigError);
-});
-
-test('validateConfig: activate.claudeModel passthrough / 缺省 null / 非字符串拒绝（codexModel 2026-09-25 丢键事故同型预防）', () => {
-  const raw = structuredClone(VALID);
-  raw.jobs.activate.claudeModel = 'claude-haiku-5-5';
-  const cfg = validateConfig(raw);
-  assert.equal(cfg.jobs.activate.claudeModel, 'claude-haiku-5-5');
-
-  assert.equal(validateConfig(structuredClone(VALID)).jobs.activate.claudeModel, null);
-
-  const bad = structuredClone(VALID);
-  bad.jobs.activate.claudeModel = 42;
-  assert.throws(() => validateConfig(bad), ConfigError);
-});
-
-test('validateConfig: activate.claudeRunner/claudeCliTimeoutSec —— 白名单透传 + 默认 host-cli/180（2026-10-19 新键，丢键事故同型预防）', () => {
-  const raw = structuredClone(VALID);
-  raw.jobs.activate.claudeRunner = 'host-cli';
-  raw.jobs.activate.claudeCliTimeoutSec = 240;
-  const cfg = validateConfig(raw);
-  assert.equal(cfg.jobs.activate.claudeRunner, 'host-cli');
-  assert.equal(cfg.jobs.activate.claudeCliTimeoutSec, 240);
-
-  // 缺省：host-cli / 180
-  const def = validateConfig(structuredClone(VALID)).jobs.activate;
-  assert.equal(def.claudeRunner, 'host-cli');
-  assert.equal(def.claudeCliTimeoutSec, 180);
-
-  // direct 已被指纹门控证死，不留开关
-  const bad = structuredClone(VALID);
-  bad.jobs.activate.claudeRunner = 'direct';
-  assert.throws(() => validateConfig(bad), /host-cli/);
-
-  const bad2 = structuredClone(VALID);
-  bad2.jobs.activate.claudeCliTimeoutSec = 0;
-  assert.throws(() => validateConfig(bad2), ConfigError);
-});
-
-test('validateConfig: claude 节归一 —— enabled 时 credentialFile/sessionDir 必填', () => {
-  const raw = structuredClone(VALID);
-  raw.claude = {
-    enabled: true,
-    credentialFile: '/app/claude-config/.credentials.json',
-    sessionDir: '/app/claude-config/projects',
-    displayName: 'Claude',
-    badge: 'Pro',
-    models: ['claude-opus-5-5'],
-  };
-  const cfg = validateConfig(raw);
+  assert.deepEqual(raw, before);
+  assert.deepEqual(cfg.allProviders.map(p => p.id), ['gemini', 'glm', 'claude', 'codex', 'dashscope', 'deepseek']);
+  assert.deepEqual(cfg.providers.map(p => p.id), ['glm', 'codex', 'deepseek']);
+  assert.equal(cfg.providers[2].type, 'openai');
+  assert.equal(cfg.allProviders[0].plan, 'Ultra');
+  assert.equal(cfg.allProviders[0].monitor, true);
+  assert.equal(cfg.allProviders[4].role, 'routable');
   assert.deepEqual(cfg.claude, {
-    enabled: true,
-    credentialFile: '/app/claude-config/.credentials.json',
-    sessionDir: '/app/claude-config/projects',
-    displayName: 'Claude',
-    badge: 'Pro',
-    models: ['claude-opus-5-5'],
+    enabled: true, credentialFile: claude.credentialFile, sessionDir: claude.sessionDir,
+    displayName: 'Claude', badge: 'Max', plan: 'Max', models: ['claude-haiku-5-5'],
   });
+  assert.equal(cfg.embeddings.workspaceIdRef, dashscope.workspaceIdRef);
+  assert.equal(cfg.embeddings.defaultDimensions, 1024);
+  assert.equal(cfg.embeddings.batchSize, 10);
+  assert.equal(cfg.embeddings.region, 'cn-beijing');
+  assert.equal(cfg.embeddings.balanceAccessKeyIdRef, 'env:BSS_ID');
+  assert.equal(cfg.embeddings.balanceAccessKeySecretRef, 'env:BSS_SECRET');
+  assert.deepEqual(cfg.imageGeneration, { provider: 'codex', model: 'gpt-image-2', size: 'auto' });
+  assert.deepEqual(cfg.codexResetForecast, { enabled: false, intervalSec: 300 });
+  assert.equal(cfg.jobs.activate.model, 'glm-5.3-flash');
+  assert.equal(cfg.jobs.activate.codexModel, 'gpt-6-luna');
+  assert.equal(cfg.jobs.activate.claudeModel, 'claude-haiku-5-5');
+  assert.equal(cfg.jobs.activate.geminiModel, 'gemini-cli');
+  assert.equal(cfg.jobs.activate.claudeCliTimeoutSec, 240);
+  assert.equal(cfg.jobs.activate.geminiCliTimeoutSec, 75);
+  assert.equal(cfg.jobs.activate.claudeTokenRefreshMarginSec, 0);
+  assert.equal(cfg.jobs.activate.prompt, 'say ok');
+  assert.equal(cfg.jobs.activate.giveUpAfterSec, 800);
 });
 
-test('validateConfig: claude 节缺省/禁用 → null；enabled 缺省视为 true', () => {
-  assert.equal(validateConfig(structuredClone(VALID)).claude, null);
-
-  const off = structuredClone(VALID);
-  off.claude = { enabled: false }; // 禁用时无需路径
-  assert.equal(validateConfig(off).claude, null);
-
-  const implicit = structuredClone(VALID);
-  implicit.claude = { credentialFile: '/c', sessionDir: '/s' }; // enabled 缺省 → true
-  assert.equal(validateConfig(implicit).claude.enabled, true);
-
-  const disp = structuredClone(VALID);
-  disp.claude = { credentialFile: '/c', sessionDir: '/s', models: ['claude-opus-5-5'] };
-  assert.deepEqual(validateConfig(disp).claude.models, ['claude-opus-5-5']);
-  const noModels = structuredClone(VALID);
-  noModels.claude = { credentialFile: '/c', sessionDir: '/s' };
-  assert.deepEqual(validateConfig(noModels).claude.models, []); // normalize → 总是数组
+test('all legacy section, provider type and activation keys point to config:migrate', () => {
+  const reject = (raw, path) => assert.throws(() => validateConfig(raw), error =>
+    error instanceof ConfigError && error.message.includes(path) && error.message.includes('npm run config:migrate'));
+  for (const key of ['claude', 'embeddings', 'imageGeneration', 'codexResetForecast']) {
+    reject({ ...VALID, [key]: null }, key);
+  }
+  for (const key of ['model', 'codexModel', 'claudeModel', 'claudeCliTimeoutSec', 'claudeTokenRefreshMarginSec', 'geminiModel', 'geminiCliTimeoutSec']) {
+    reject({ ...VALID, jobs: { activate: { [key]: 'legacy' } } }, `jobs.activate.${key}`);
+  }
+  reject({ ...VALID, providers: [{ ...VALID.providers[0], type: 'glm' }] }, 'providers[0].type');
 });
 
-test('validateConfig: claude 节负例 —— 缺路径/坏类型', () => {
-  for (const [mutate, msg] of [
-    [(r) => { r.claude = { enabled: true }; }, 'claude.credentialFile'],
-    [(r) => { r.claude = { enabled: true, credentialFile: '/c' }; }, 'claude.sessionDir'],
-    [(r) => { r.claude = { enabled: 'yes', credentialFile: '/c', sessionDir: '/s' }; }, 'claude.enabled'],
-    [(r) => { r.claude = { credentialFile: '/c', sessionDir: '/s', displayName: 42 }; }, 'claude.displayName'],
-    [(r) => { r.claude = { credentialFile: '/c', sessionDir: '/s', models: 'claude-opus-5-5' }; }, 'claude.models'],
-    [(r) => { r.claude = { credentialFile: '/c', sessionDir: '/s', models: [] }; }, 'claude.models'],
-    [(r) => { r.claude = { credentialFile: '/c', sessionDir: '/s', models: ['ok', 42] }; }, 'claude.models'],
-    [(r) => { r.claude = 'nope'; }, 'claude:'],
-  ]) {
-    const bad = structuredClone(VALID);
-    mutate(bad);
-    assert.throws(() => validateConfig(bad), ConfigError, msg);
+test('glm and codex retain independent activation models and project the first active model', () => {
+  for (const [field, base] of [['model', VALID.providers[0]], ['codexModel', codex]]) {
+    const entry = (id, model, enabled = true) => ({ ...base, id, enabled, activation: { model } });
+    for (const [first, second] of [['m1', 'm1'], ['m1', 'm2'], ['m2', 'm1']]) {
+      const providers = [entry('first', first), entry('second', second)];
+      for (const order of [providers, [...providers].reverse()]) {
+        const cfg = validateConfig({ ...VALID, providers: order });
+        assert.equal(cfg.jobs.activate[field], order[0].activation.model);
+        assert.deepEqual(cfg.providers.map(p => p.activation), order.map(p => p.activation));
+      }
+    }
+    const active = entry('active', 'm1');
+    const inactive = entry('inactive', 'm2', false);
+    for (const providers of [[inactive, active], [active, inactive]]) {
+      const cfg = validateConfig({ ...VALID, providers });
+      assert.equal(cfg.jobs.activate[field], 'm1');
+      assert.deepEqual(cfg.providers.map(p => p.id), ['active']);
+      assert.deepEqual(cfg.allProviders.map(p => p.id), providers.map(p => p.id));
+    }
+    assert.equal(validateConfig({ ...VALID, providers: [inactive] }).jobs.activate[field], null);
   }
 });
 
-test('validateConfig rejects: no providers / bad type / baseUrl without chat/completions / dup ids / empty keys', () => {
+test('a GLM sibling without activation does not conflict with explicitly disabled activation', () => {
+  const { activation, ...glm } = VALID.providers[0];
+  const providers = [
+    { ...glm, activation: { enabled: false, model: 'm1' } },
+    { ...glm, id: 'glm-sibling' },
+  ];
+  assert.equal(validateConfig({ ...VALID, providers }).jobs.activate.model, null);
+});
+
+test('disabled activations do not project models even beside explicitly enabled siblings', () => {
+  for (const [base, field] of [[VALID.providers[0], 'model'], [codex, 'codexModel']]) {
+    const inactive = { ...base, activation: { enabled: false, model: 'inactive-model' } };
+    const alsoInactive = { ...base, id: 'also-inactive', activation: { enabled: false, model: 'different-model' } };
+    const active = { ...base, id: 'active', activation: { enabled: true, model: 'active-model' } };
+    for (const providers of [[inactive, active], [active, inactive]]) {
+      const cfg = validateConfig({ ...VALID, providers });
+      assert.equal(cfg.jobs.activate[field], 'active-model');
+      assert.deepEqual(cfg.providers.map(p => p.activation), providers.map(p => p.activation));
+    }
+    assert.equal(validateConfig({ ...VALID, providers: [inactive, alsoInactive] }).jobs.activate[field], null);
+  }
+  const providers = [codex, ...[claude, gemini].map(provider => ({
+    ...provider, activation: { enabled: false, model: 'inactive-model' },
+  }))];
+  const { jobs } = validateConfig({ ...VALID, providers });
+  assert.equal(jobs.activate.claudeModel, null);
+  assert.equal(jobs.activate.geminiModel, null);
+});
+
+test('activation fallbackModel is optional, preserved, and must be a non-empty string', () => {
+  const glm = VALID.providers[0];
+  const activation = { model: 'auto', fallbackModel: 'glm-5.3-flash' };
+  const cfg = validateConfig({ ...VALID, providers: [{ ...glm, activation }] });
+  assert.deepEqual(cfg.providers[0].activation, activation);
+  assert.equal(cfg.jobs.activate.model, 'auto');
+  for (const fallbackModel of ['', ' ', null, 42]) {
+    const providers = [{ ...glm, activation: { ...activation, fallbackModel } }];
+    assert.throws(() => validateConfig({ ...VALID, providers }), /activation\.fallbackModel/);
+  }
+});
+
+test('duplicate singleton drivers reject disabled duplicates as well', () => {
+  for (const first of [claude, gemini, dashscope]) {
+    for (const enabled of [true, false]) {
+      const providers = [first, { ...first, id: `${first.id}-2`, enabled }];
+      assert.throws(() => validateConfig({ ...VALID, providers }), new RegExp(`at most one ${first.driver}`));
+    }
+  }
+});
+
+test('only enabled codex declarations count toward each addon and image singleton', () => {
+  for (const [settings, projection, label] of [
+    [{ endpoints: { images: { model: 'image' } } }, 'imageGeneration', 'endpoints.images'],
+    [{ addons: { resetForecast: { enabled: true } } }, 'codexResetForecast', 'addons.resetForecast'],
+  ]) {
+    const owner = { ...codex, ...settings };
+    const duplicate = { ...owner, id: 'second' };
+    const disabled = { ...duplicate, enabled: false };
+    for (const providers of [[owner, duplicate], [duplicate, owner]]) {
+      assert.throws(() => validateConfig({ ...VALID, providers }), new RegExp(`at most one enabled codex ${label}`));
+    }
+    for (const providers of [[disabled, owner], [owner, disabled]]) {
+      assert.deepEqual(validateConfig({ ...VALID, providers })[projection], validateConfig({ ...VALID, providers: [owner] })[projection]);
+    }
+    assert.equal(validateConfig({ ...VALID, providers: [disabled] })[projection], null);
+  }
+});
+
+test('disabled providers skip runtime requirements and do not project; enabled entries validate requirements', () => {
+  const providers = ['glm', 'openai', 'deepseek', 'codex', 'claude', 'dashscope', 'gemini'].map(driver => ({
+    id: driver, driver, enabled: false, activation: { model: 'not-active' },
+  }));
+  const cfg = validateConfig({ ...VALID, providers });
+  assert.equal(cfg.allProviders.length, 7);
+  assert.deepEqual(cfg.providers, []);
+  for (const section of ['claude', 'embeddings', 'imageGeneration', 'codexResetForecast']) assert.equal(cfg[section], null);
+  for (const field of ['model', 'codexModel', 'claudeModel', 'geminiModel']) assert.equal(cfg.jobs.activate[field], null);
+  for (const provider of providers.filter(p => p.driver !== 'gemini')) {
+    assert.throws(() => validateConfig({ ...VALID, providers: [{ ...provider, enabled: true }] }), ConfigError);
+  }
+  assert.throws(() => validateConfig({ ...VALID, providers: [{ ...gemini, enabled: null }] }), /enabled/);
+  assert.throws(() => validateConfig({ ...VALID, providers: [{ ...dashscope, workspaceIdRef: undefined }] }), /workspaceIdRef/);
+  assert.throws(() => validateConfig({ ...VALID, providers: [{ ...gemini, plan: ' ' }] }), /plan/);
+  assert.throws(() => validateConfig({ ...VALID, providers: [{ ...claude, activation: { cliTimeoutSec: 0 } }] }), /cliTimeoutSec/);
+  assert.throws(() => validateConfig({ ...VALID, providers: [{ ...codex, activation: { model: 42 } }] }), /activation.model/);
+  assert.throws(() => validateConfig({ ...VALID, jobs: { activate: { claudeRunner: 'direct' } } }), /claudeRunner/);
+  assert.deepEqual(validateConfig({ ...VALID, providers: [claude] }).claude.models, []);
+  assert.deepEqual(validateConfig({ ...VALID, providers: [{ ...claude, models: [] }] }).claude.models, []);
+});
+
+test('validateConfig rejects: no providers / bad driver / baseUrl without chat/completions / dup ids / empty keys', () => {
   const cases = [
     { ...structuredClone(VALID), providers: [] },
-    { ...structuredClone(VALID), providers: [{ ...VALID.providers[0], type: 'nope' }] },
+    { ...structuredClone(VALID), providers: [{ ...VALID.providers[0], driver: 'nope' }] },
     { ...structuredClone(VALID), providers: [{ ...VALID.providers[0], baseUrl: 'https://x.example/v1' }] },
     {
       ...structuredClone(VALID),
@@ -273,10 +339,19 @@ test('validateConfig: gateway.keys 负例 —— 空条目/缺 key/坏 app 类�
   }
 });
 
-test('validateConfig: activate.model required when activation enabled', () => {
-  const cfg = structuredClone(VALID);
-  delete cfg.jobs;
-  assert.throws(() => validateConfig(cfg), ConfigError);
+test('activate defaults remain usable without a vendor activation model', () => {
+  const cfg = validateConfig({ gateway: VALID.gateway, providers: [codex] });
+  assert.equal(cfg.jobs.activate.enabled, true);
+  assert.equal(cfg.jobs.activate.model, null);
+  assert.equal(cfg.jobs.activate.codexModel, null);
+  assert.equal(cfg.jobs.activate.claudeModel, null);
+  assert.equal(cfg.jobs.activate.geminiModel, null);
+  assert.equal(cfg.jobs.activate.giveUpAfterSec, 900);
+  assert.equal(cfg.jobs.activate.claudeRunner, 'host-cli');
+  assert.equal(cfg.jobs.activate.claudeCliTimeoutSec, 180);
+  assert.equal(cfg.jobs.activate.geminiCliTimeoutSec, 90);
+  assert.equal(cfg.jobs.activate.claudeTokenRefreshMarginSec, 900);
+  assert.ok(!('prompt' in cfg.jobs.activate));
 });
 
 test('resolveRef: env / env+default / literal', () => {
@@ -385,7 +460,7 @@ test('validateConfig: visionRouting 负例 —— 同一模型跨 provider 声�
   ];
   raw.providers.push({
     id: 'glm-backup',
-    type: 'glm',
+    driver: 'glm',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
     apiKeyRef: 'env:GLM_BACKUP_KEY',
     models: [
@@ -405,7 +480,7 @@ test('validateConfig: visionRouting 一致声明跨 provider 通过（各声明�
   ];
   raw.providers.push({
     id: 'glm-backup',
-    type: 'glm',
+    driver: 'glm',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
     apiKeyRef: 'env:GLM_BACKUP_KEY',
     models: [
@@ -426,14 +501,13 @@ test('loadConfig: reads YAML then JSON, prefers yaml; missing dir throws', () =>
       '    - env:GW_KEY',
       'providers:',
       '  - id: a',
-      '    type: openai',
+      '    driver: glm',
       '    baseUrl: https://a.example/v1/chat/completions',
       '    apiKeyRef: env:A_KEY',
       '    models:',
       '      - m1',
-      'jobs:',
-      '  activate:',
-      '    model: m1',
+      '    activation:',
+      '      model: m1',
     ].join('\n'));
     const cfg = loadConfig(dir);
     assert.equal(cfg.providers[0].id, 'a');
@@ -470,7 +544,7 @@ test('loadConfig: YAML 块序列 visionRouting 解析并挂载（与 config.exam
       '    - env:GW_KEY',
       'providers:',
       '  - id: a',
-      '    type: openai',
+      '    driver: openai',
       '    baseUrl: https://a.example/v1/chat/completions',
       '    apiKeyRef: env:A_KEY',
       '    models:',
@@ -484,9 +558,6 @@ test('loadConfig: YAML 块序列 visionRouting 解析并挂载（与 config.exam
       '        modalities:',
       '          - text',
       '          - image',
-      'jobs:',
-      '  activate:',
-      '    model: glm-5.3-flash',
     ].join('\n'));
     const cfg = loadConfig(dir);
     assert.deepEqual(cfg.providers[0].visionRouting, { 'glm-5.3': { strategy: 'reroute', target: 'glm-5.3-flash' } });

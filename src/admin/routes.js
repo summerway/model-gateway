@@ -43,7 +43,10 @@ export function createAdminRoutes({ auth, config, catalog, configChanges, opsRou
       const post = req.method === 'POST';
       const reply = value => sendJson(res, 200, value, { 'cache-control': 'no-store' });
       if (get && resource === '/status') return reply({ version, uptime: process.uptime(), mode: auth.mode, ...configChanges.metadata() });
-      if (get && resource === '/config') return reply({ config: redactConfig({ ...config, providers: catalog.providers }), ...configChanges.metadata() });
+      if (get && resource === '/config') {
+        const raw = typeof configChanges?.readRaw === 'function' ? configChanges.readRaw() : { ...config, providers: catalog.providers };
+        return reply({ config: redactConfig(raw), ...configChanges.metadata() });
+      }
       if (get && resource === '/models') return reply(models());
       const readPaths = { '/providers': '/internal/dashboard', '/quota': '/internal/quota', '/events': '/internal/events', '/inbox': '/internal/inbox' };
       if (get && readPaths[resource]) {

@@ -2,6 +2,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { QuotaProbe } from '../src/ops/jobs/quota-probe.js';
 import { WindowActivator } from '../src/ops/jobs/window-activator.js';
 import { EventLog } from '../src/events.js';
@@ -9,6 +10,7 @@ import { parseSmtpUrl } from '../src/ops/notify.js';
 
 const PROVIDER = {
   id: 'glm-main',
+  driver: 'glm',
   type: 'glm',
   baseUrl: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
   apiKeyRef: 'env:TEST_GLM_KEY',
@@ -27,6 +29,51 @@ function okBody(resetMs = Date.now() + 3600_000) {
     },
   };
 }
+
+test('quota probe dispatches all five active drivers through the lazy registry', async () => {
+  const providers = [
+    { id: 'coding', driver: 'glm', baseUrl: PROVIDER.baseUrl, apiKeyRef: 'env:MG72_GLM:test' },
+    { id: 'prepaid', driver: 'deepseek', type: 'openai', baseUrl: 'https://example.com/v1', apiKeyRef: 'env:MG72_DS:test' },
+    { id: 'chat', driver: 'codex' },
+    { id: 'subscription', driver: 'claude', credentialFile: 'test-credentials.json' },
+    { id: 'bailian', driver: 'dashscope', quota: {
+      balanceAccessKeyIdRef: 'env:MG72_BSS_ID:test', balanceAccessKeySecretRef: 'env:MG72_BSS_SECRET:test',
+    } },
+  ];
+  const responses = new Map([
+    ['/api/monitor/usage/quota/limit', okBody()],
+    ['/user/balance', { is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '11' }] }],
+    ['/backend-api/wham/usage', { plan_type: 'pro', rate_limit: { primary_window: { used_percent: 12 } } }],
+    ['/api/oauth/usage', { five_hour: { utilization: 13 } }],
+    ['/', { Success: true, Code: '200', Data: { AvailableAmount: '14', Currency: 'CNY' } }],
+  ]);
+  const called = [];
+  const probe = new QuotaProbe({
+    providers: [...providers, { id: 'disabled', driver: 'glm', enabled: false },
+      { id: 'observed', driver: 'gemini' }, { id: 'no-probe', driver: 'openai', baseUrl: 'https://api.deepseek.com/v1' }],
+    registry: new Map([['chat', { runtime: { getAccessToken: async () => 'test-codex-token' } }]]),
+    fs: { readFileSync: () => JSON.stringify({ claudeAiOauth: { accessToken: 'test-claude-token' } }) },
+    fetch: async (input) => {
+      const path = new URL(input).pathname;
+      called.push(path);
+      assert.ok(responses.has(path), `unexpected probe URL: ${input}`);
+      return Response.json(responses.get(path));
+    },
+  });
+  assert.deepEqual([...probe.state.keys()], providers.map(provider => provider.id));
+  const snapshot = await probe.tick({ force: true });
+  assert.deepEqual(called.sort(), [...responses.keys()].sort());
+  assert.ok(Object.values(snapshot).every(quota => quota.ok));
+  assert.equal(snapshot.coding.level, 'MAX3');
+  assert.equal(snapshot.prepaid.balance.total, '11');
+  assert.equal(snapshot.chat.level, 'pro');
+  assert.equal(snapshot.subscription.tiers.fiveHour.usedPercent, 13);
+  assert.equal(snapshot.bailian.balance.total, '14');
+
+  const source = readFileSync(new URL('../src/ops/jobs/quota-probe.js', import.meta.url), 'utf8');
+  assert.match(source, /await loadQuotaDriver\(st\.driver\)/);
+  assert.doesNotMatch(source.replace('provider.driver ?? provider.type', ''), /\.type\b|isDeepseekProvider/);
+});
 
 test('quota probe: success cached within TTL; force bypasses', async () => {
   process.env.TEST_GLM_KEY = 'k';
@@ -180,6 +227,262 @@ test('quota probe: nextFiveHourReset returns earliest future reset', async () =>
     delete process.env.TEST_GLM_KEY;
   }
 });
+
+function codexQuotaResponse(usedPercent) {
+  return Response.json({ plan_type: 'plus', rate_limit: { primary_window: { used_percent: usedPercent } } });
+}
+
+function codexProbeFixture(fetch) {
+  const clock = { now: Date.UTC(2026, 11, 6) };
+  const disk = { generation: 1, accountId: 'account-a' };
+  const runtime = {
+    generation: 1,
+    credentials: { accountId: 'account-a' },
+    getAccessToken: async () => 'test-token',
+    async syncFromDisk() {
+      this.generation = disk.generation;
+      this.credentials = { accountId: disk.accountId };
+    },
+  };
+  const events = new EventLog();
+  const probe = new QuotaProbe({
+    providers: [{ id: 'codex', driver: 'codex' }],
+    registry: new Map([['codex', { runtime }]]),
+    events,
+    fetch,
+    now: () => clock.now,
+    jitter: () => 0.5,
+  });
+  return { clock, disk, runtime, events, probe };
+}
+
+test('quota probe: 429 honors Retry-After above the cap and serves stale data until retry', async () => {
+  let calls = 0;
+  const { clock, events, probe } = codexProbeFixture(async () => {
+    calls += 1;
+    if (calls === 2) return new Response(null, { status: 429, headers: { 'Retry-After': '900' } });
+    return codexQuotaResponse(calls);
+  });
+  await probe.tick();
+  clock.now += 180_000;
+  const { codex: limited } = await probe.tick();
+  const retryAt = clock.now + 900_000 + 15_000;
+  assert.equal(Date.parse(limited.nextAttemptAt), retryAt);
+  assert.equal(limited.rateLimitedUntil, limited.nextAttemptAt);
+  assert.equal(limited.stale, true);
+  assert.equal(limited.tiers.fiveHour.usedPercent, 1);
+  const [error] = events.list({ type: 'probe_error' });
+  assert.equal(error.status, 429);
+  assert.equal(error.rateLimitedUntil, limited.rateLimitedUntil);
+
+  clock.now = retryAt - 1;
+  await probe.tick();
+  assert.equal(calls, 2);
+  clock.now = retryAt + 1;
+  const { codex: recovered } = await probe.tick();
+  assert.equal(calls, 3);
+  assert.equal(recovered.tiers.fiveHour.usedPercent, 3);
+  assert.equal(recovered.stale, false);
+  assert.equal(recovered.rateLimitedUntil, undefined);
+});
+
+test('quota probe: caps extreme Retry-After and emits valid deadlines near the Date limit', async () => {
+  const { clock, events, probe } = codexProbeFixture(async () =>
+    new Response(null, { status: 429, headers: { 'Retry-After': '9000000000000' } }));
+  const maxDateMs = 8.64e15;
+  const cappedDelay = 365 * 24 * 3600 * 1000 + 15_000;
+  for (const now of [clock.now, maxDateMs - 1000]) {
+    clock.now = now;
+    await probe.refresh('codex', { force: true });
+    const limited = probe.snapshot().codex;
+    const expected = new Date(Math.min(now + cappedDelay, maxDateMs)).toISOString();
+    assert.equal(limited.nextAttemptAt, expected);
+    assert.equal(limited.rateLimitedUntil, expected);
+    assert.equal(limited.lastErrorAt, new Date(now).toISOString());
+    assert.ok(events.list({ type: 'probe_error' }).some(event => event.rateLimitedUntil === expected));
+  }
+});
+
+test('quota probe: force cannot hammer a rate-limited upstream inside the Retry-After window (F-19)', async () => {
+  process.env.TEST_GLM_KEY = 'k';
+  let calls = 0;
+  let clock = 1_000_000;
+  const events = new EventLog();
+  const probe = new QuotaProbe({
+    providers: [{ ...PROVIDER, id: 'glm-primary' }],
+    jobs: { probe: { intervalSec: 300, cacheTtlSec: 300, backoffStartSec: 60, backoffMaxSec: 3600 } },
+    events,
+    fetch: async () => {
+      calls += 1;
+      return calls === 1
+        ? new Response(null, { status: 429, headers: { 'Retry-After': '900' } })
+        : new Response(JSON.stringify(okBody()), { status: 200 });
+    },
+    now: () => clock,
+    jitter: () => 0,
+  });
+  try {
+    // 首探即 429（Retry-After 900s，无既有快照）
+    assert.equal(await probe.refresh('glm-primary', { force: true }), null);
+    const limited = probe.snapshot()['glm-primary'];
+    assert.equal(limited.rateLimitedUntil, new Date(clock + 900_000).toISOString());
+    // 900s 窗口内连点 force 也不再打上游：返回 stale 视图（含限流时限）
+    clock += 60_000;
+    const held = await probe.refresh('glm-primary', { force: true });
+    assert.equal(calls, 1, 'Retry-After 窗口内 force 不发探测');
+    assert.deepEqual(held, {
+      stale: true,
+      providerId: 'glm-primary',
+      rateLimitedUntil: new Date(clock + 840_000).toISOString(),
+    });
+    // 窗口一过 → force 立即恢复探测并成功
+    clock += 840_001;
+    assert.equal((await probe.refresh('glm-primary', { force: true })).ok, true);
+    assert.equal(calls, 2);
+    const recovered = probe.snapshot()['glm-primary'];
+    assert.equal(recovered.stale, false);
+    assert.equal(recovered.rateLimitedUntil, undefined);
+  } finally {
+    delete process.env.TEST_GLM_KEY;
+  }
+});
+
+test('quota probe: 401/403 use auth backoff and emit one error per credential generation', async () => {
+  let calls = 0;
+  const { clock, disk, events, probe } = codexProbeFixture(async () => {
+    calls += 1;
+    return new Response(null, { status: calls === 3 ? 403 : 401 });
+  });
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const { codex } = await probe.tick();
+    assert.equal(calls, attempt);
+    assert.equal(Date.parse(codex.nextAttemptAt), clock.now + 900_000);
+    assert.equal(codex.backingOff, true);
+    clock.now += 900_000;
+  }
+  assert.equal(events.list({ type: 'probe_error' }).length, 1);
+
+  clock.now -= 1;
+  await probe.tick();
+  assert.equal(calls, 3);
+  disk.generation += 1;
+  await probe.tick();
+  assert.equal(calls, 4);
+  assert.equal(events.list({ type: 'probe_error' }).length, 2);
+});
+
+test('quota probe: success does not reset auth error deduplication within the same generation', async () => {
+  const statuses = [401, 200, 403, 403];
+  const { disk, events, probe } = codexProbeFixture(async () => {
+    const status = statuses.shift();
+    return status === 200 ? codexQuotaResponse(42) : new Response(null, { status });
+  });
+  const refresh = () => probe.refresh('codex', { force: true });
+  assert.equal(await refresh(), null);
+  assert.equal((await refresh()).tiers.fiveHour.usedPercent, 42);
+  assert.equal(await refresh(), null);
+  assert.equal(probe.snapshot().codex.stale, true);
+  assert.deepEqual(events.list({ type: 'probe_error' }).map(event => event.status), [401]);
+
+  disk.generation += 1;
+  assert.equal(await refresh(), null);
+  assert.equal(statuses.length, 0);
+  assert.equal(events.list({ type: 'probe_error' }).length, 2);
+});
+
+for (const gate of ['cache', 'auth backoff']) {
+  test(`quota probe: disk generation change bypasses ${gate} and clears old quota before fetching`, async () => {
+    let calls = 0;
+    let duringAccountB;
+    const { clock, disk, probe } = codexProbeFixture(async (_url, { headers }) => {
+      calls += 1;
+      if (headers['ChatGPT-Account-Id'] === 'account-b') {
+        duringAccountB = probe.snapshot().codex;
+        return codexQuotaResponse(42);
+      }
+      if (calls === 2) return new Response(null, { status: 401 });
+      return codexQuotaResponse(11);
+    });
+    await probe.tick();
+    if (gate === 'auth backoff') {
+      clock.now += 180_000;
+      const { codex } = await probe.tick();
+      assert.equal(codex.backingOff, true);
+      assert.equal(codex.stale, true);
+    }
+    const previousCalls = calls;
+    await probe.tick();
+    assert.equal(calls, previousCalls);
+
+    disk.generation += 1;
+    disk.accountId = 'account-b';
+    const { codex } = await probe.tick();
+    assert.equal(calls, previousCalls + 1);
+    assert.equal(duringAccountB.tiers, null);
+    assert.equal(duringAccountB.nextAttemptAt, null);
+    assert.equal(duringAccountB.lastError, null);
+    assert.equal(codex.tiers.fiveHour.usedPercent, 42);
+    assert.equal(codex.stale, false);
+  });
+}
+
+test('quota probe: discards an in-flight 401 from an older credential generation', async () => {
+  const started = Promise.withResolvers();
+  const oldResponse = Promise.withResolvers();
+  const { disk, runtime, events, probe } = codexProbeFixture(async (_url, { headers }) => {
+    if (headers['ChatGPT-Account-Id'] === 'account-a') {
+      started.resolve();
+      return oldResponse.promise;
+    }
+    return codexQuotaResponse(42);
+  });
+  const pending = probe.refresh('codex');
+  await started.promise;
+  disk.generation += 1;
+  disk.accountId = 'account-b';
+  await runtime.syncFromDisk();
+  oldResponse.resolve(new Response(null, { status: 401 }));
+  assert.equal(await pending, null);
+  const discarded = probe.snapshot().codex;
+  assert.equal(discarded.lastError, null);
+  assert.equal(discarded.nextAttemptAt, null);
+  assert.equal(events.list({ type: 'probe_error' }).length, 0);
+  const { codex } = await probe.tick();
+  assert.equal(codex.tiers.fiveHour.usedPercent, 42);
+  assert.equal(codex.backingOff, false);
+});
+
+for (const method of ['refresh', 'tick']) {
+  test(`quota probe: ${method} probes the new generation while the old request is blocked`, { timeout: 3000 }, async () => {
+    const started = Promise.withResolvers();
+    const oldResponse = Promise.withResolvers();
+    const accounts = [];
+    const { disk, events, probe } = codexProbeFixture(async (_url, { headers }) => {
+      const account = headers['ChatGPT-Account-Id'];
+      accounts.push(account);
+      if (account === 'account-a') {
+        started.resolve();
+        return oldResponse.promise;
+      }
+      return codexQuotaResponse(42);
+    });
+    const pending = probe.refresh('codex');
+    try {
+      await started.promise;
+      disk.generation += 1;
+      disk.accountId = 'account-b';
+      if (method === 'refresh') await probe.refresh('codex');
+      else await probe.tick();
+      assert.deepEqual(accounts, ['account-a', 'account-b']);
+      assert.equal(probe.snapshot().codex.tiers.fiveHour.usedPercent, 42);
+    } finally {
+      oldResponse.resolve(codexQuotaResponse(11));
+    }
+    assert.equal(await pending, null);
+    assert.equal(probe.snapshot().codex.tiers.fiveHour.usedPercent, 42);
+    assert.equal(events.list({ type: 'probe_error' }).length, 0);
+  });
+}
 
 // ── window activator ───────────────────────────────────────────────────────
 
@@ -365,6 +668,31 @@ test('activator drains old reset before a newer probe reset and never reactivate
     assert.equal(calls, 2);
     assert.equal(events.list({ type: 'activation' })[0].resetFor, new Date(newer).toISOString());
   } finally { delete process.env.TEST_GLM_KEY; }
+});
+
+test('activator skips invalid direct models without calling upstream or burning backoff', async () => {
+  const now = 1_800_000_000_000;
+  const resetMs = now - 5_000;
+  const provider = { ...PROVIDER, activation: { model: 'image-test' } };
+  const events = new EventLog();
+  let requests = 0;
+  const activator = new WindowActivator({
+    providers: [provider], now: () => now, events,
+    pricing: { typeFor: model => model === 'image-test' ? 'image' : 'chat' },
+    quotaProbe: { fiveHourObservation: () => ({ resetMs, resetsAt: new Date(resetMs).toISOString() }) },
+    fetch: async () => { requests++; return new Response('{}', { status: 200 }); },
+  });
+  await activator.tick();
+  await activator.tick();
+  const state = activator.snapshot()[provider.id];
+  assert.equal(requests, 0);
+  assert.equal(state.attempts, 0);
+  assert.equal(state.failures, 0);
+  assert.equal(state.nextAttemptAt, null);
+  assert.deepEqual(state.modelInvalid, { model: 'image-test', reason: 'non-text model' });
+  assert.equal(events.list({ type: 'activation_model_invalid' }).length, 1);
+  activator.updateProviders([{ ...provider, activation: { model: 'auto' } }]);
+  assert.equal(activator.snapshot()[provider.id].modelInvalid, null);
 });
 
 test('activator: failure → backoff (no burst), event recorded, single notify flagged', async () => {

@@ -95,13 +95,14 @@ function gateway(events) {
   });
 }
 
-test('e2e: 超限 POST /v1/chat/completions → 413 JSON（非连接重置），request_error 记账，client_abort 为零', { timeout: 60000 }, async () => {
+test('e2e: 超限 POST /v1/chat/completions → 413 JSON（非连接重置），request_error 记账，client_abort 为零', { timeout: 60000 }, async (t) => {
   const events = new EventLog(50);
-  const t = await gateway(events);
+  const gw = await gateway(events);
+  t.after(() => gw.server.close());
   // 70MB：明显超 64MB 硬限；带 2 个 data-url 图片核验消息诊断
   const img = 'data:image/png;base64,' + 'A'.repeat(1024);
   const body = JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: img } }, { type: 'image_url', image_url: { url: img } }, { type: 'text', text: 'x'.repeat(70 * 1024 * 1024) }] }] });
-  const res = await fetch(`${t.url}/v1/chat/completions`, {
+  const res = await fetch(`${gw.url}/v1/chat/completions`, {
     method: 'POST',
     headers: { authorization: 'Bearer gw-test-key', 'content-type': 'application/json' },
     body,
@@ -118,15 +119,15 @@ test('e2e: 超限 POST /v1/chat/completions → 413 JSON（非连接重置），
   assert.equal(errs.length, 1);
   assert.equal(errs[0].status, 413);
   assert.equal(events.list({ type: 'client_abort' }).length, 0, '413 must not be booked as client_abort');
-  t.server.close();
 });
 
-test('e2e: 软阈值（>48MB ≤64MB）请求正常转发并记 body_near_limit 事件', { timeout: 60000 }, async () => {
+test('e2e: 软阈值（>48MB ≤64MB）请求正常转发并记 body_near_limit 事件', { timeout: 60000 }, async (t) => {
   const events = new EventLog(50);
-  const t = await gateway(events);
+  const gw = await gateway(events);
+  t.after(() => gw.server.close());
   // 50MB 文本体：超软限（48MB）未超硬限（64MB）
   const body = JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: 'y'.repeat(50 * 1024 * 1024) }] });
-  const res = await fetch(`${t.url}/v1/chat/completions`, {
+  const res = await fetch(`${gw.url}/v1/chat/completions`, {
     method: 'POST',
     headers: { authorization: 'Bearer gw-test-key', 'content-type': 'application/json' },
     body,
@@ -137,5 +138,4 @@ test('e2e: 软阈值（>48MB ≤64MB）请求正常转发并记 body_near_limit 
   assert.equal(near.length, 1);
   assert.ok(near[0].bytes > MODEL_BODY_LIMIT_SOFT);
   assert.equal(near[0].path, '/v1/chat/completions');
-  t.server.close();
 });

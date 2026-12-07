@@ -50,6 +50,34 @@ function runtimeRecorder(calls, { failWith } = {}) {
   };
 }
 
+test('codex activation models do not leak across providers', async () => {
+  const now = 1_800_000_000_000;
+  const resetMs = now - 5_000;
+  const reset = { resetMs, resetsAt: new Date(resetMs).toISOString() };
+  const first = { ...CODEX, id: 'codex-a', driver: 'codex', activation: { model: 'gpt-6-sol' } };
+  const second = { ...CODEX, id: 'codex-b', driver: 'codex' };
+  const pricing = { costFor: model => ({ input: model === 'gpt-6-luna' ? 1 : 10 }) };
+  const run = async (other, activate) => {
+    const calls = new Map([[first.id, []], [other.id, []]]);
+    const activator = new WindowActivator({
+      providers: [first, other], jobs: { activate }, pricing, now: () => now,
+      quotaProbe: { fiveHourObservation: () => reset },
+      registry: { get: id => runtimeRecorder(calls.get(id)) },
+    });
+    await activator.tick();
+    return { calls, snapshot: activator.snapshot() };
+  };
+  const optedOut = await run(second, {});
+  assert.equal(optedOut.calls.get(first.id)[0].body.model, 'gpt-6-sol');
+  assert.deepEqual(optedOut.calls.get(second.id), []);
+  assert.equal(optedOut.snapshot[second.id].active, false);
+
+  const automatic = await run({ ...second, activation: { enabled: true } }, { codexModel: 'gpt-6-sol' });
+  assert.equal(automatic.calls.get(first.id)[0].body.model, 'gpt-6-sol');
+  assert.equal(automatic.calls.get(second.id)[0].body.model, 'gpt-6-luna');
+  assert.equal(automatic.snapshot[second.id].model, 'gpt-6-luna');
+});
+
 test('codex activator: fires one minimal request via registry runtime, anchors next window, idempotent', async () => {
   const clock = { t: 1_000_000 };
   const resetMs = clock.t + 3_600_000;

@@ -16,6 +16,11 @@ test('demo is explicitly opt-in', () => {
   assert.equal(isDemo({ MODEL_GATEWAY_DEMO: '1' }), true);
 });
 
+test('server does not hardcode subscription badges or synthesize Claude and Gemini monitor providers', async () => {
+  const source = await readFile(new URL('../src/server.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /Google AI Pro|claudeMonitorProvider|geminiMonitorProvider/);
+});
+
 test('demo fetch guard blocks external URLs and redirects, permits loopback', async t => {
   const server = http.createServer((req, res) => {
     if (req.url === '/redirect') {
@@ -98,6 +103,7 @@ test('demo server serves populated real dashboard APIs without outbound attempts
   assert.ok(dashboard.providers.filter(p => p.quota).length >= 4);
   assert.equal(dashboard.providers.find(p => p.id === 'glm-coding').quota.fiveHour.usedPercent, 93);
   assert.ok(dashboard.providers.find(p => p.id === 'codex').healthy);
+  assert.equal(dashboard.providers.find(p => p.id === 'claude').quota.fiveHour.usedPercent, 38);
   const inbox = await get('/internal/inbox');
   assert.equal(inbox.pending, 2);
   assert.equal(inbox.items[0].kind, 'upgrade');
@@ -127,7 +133,7 @@ test('demo server serves populated real dashboard APIs without outbound attempts
   // Refresh buttons and sidecar polling must also remain offline.
   assert.deepEqual((await get('/internal/dashboard?force=all')).refreshErrors, []);
   const claim = await fetch(base + '/internal/activator/claude/claim', { method: 'POST' });
-  assert.equal(await claim.json(), null);
+  assert.deepEqual(await claim.json(), { due: false, reason: 'demo mode' });
   const events = (await get('/internal/events')).events;
   assert.ok(events.some(event => event.type === 'fallback'));
   assert.ok(events.some(event => event.type === 'activation'));

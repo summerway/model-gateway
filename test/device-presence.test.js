@@ -35,7 +35,7 @@ async function setup(t, { now = () => Date.now() } = {}) {
   writeFileSync(file, JSON.stringify(DIST));
   const config = validateConfig({
     gateway: { keys: ['k'], adminKeyRef: 'env:MG27_ADMIN' },
-    providers: [{ id: 'p', type: 'openai', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:K', models: ['m'] }],
+    providers: [{ id: 'p', driver: 'openai', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:K', models: ['m'] }],
     jobs: { activate: { enabled: false } },
     observedUsage: { enabled: true, enrollKeyRef: 'env:MG27_ENROLL', devices: [{ name: 'mac-mini', keyRef: 'env:MG27_DEVICE' }] },
   });
@@ -124,7 +124,7 @@ test('renameDevice：明细改名、日聚合合并、dry-run 不写库、幂等
 });
 
 test('validateConfig：enrollKeyRef 只收 env 引用，offlineAfterSec 默认 900 且 ≥60', () => {
-  const base = (observedUsage) => ({ gateway: { keys: ['k'] }, providers: [{ id: 'p', type: 'openai', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:K', models: ['m'] }], jobs: { activate: { enabled: false } }, observedUsage });
+  const base = (observedUsage) => ({ gateway: { keys: ['k'] }, providers: [{ id: 'p', driver: 'openai', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:K', models: ['m'] }], jobs: { activate: { enabled: false } }, observedUsage });
   assert.equal(validateConfig(base({ enabled: true, apiKeyRef: 'env:A' })).observedUsage.offlineAfterSec, 900);
   assert.equal(validateConfig(base({ enabled: true, apiKeyRef: 'env:A', enrollKeyRef: 'env:E' })).observedUsage.enrollKeyRef, 'env:E');
   assert.throws(() => validateConfig(base({ enabled: true, apiKeyRef: 'env:A', enrollKeyRef: 'literal' })), /enrollKeyRef/);

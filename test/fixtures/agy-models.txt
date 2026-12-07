@@ -1,0 +1,18 @@
+⠋ Fetching available models...
+gemini-4-neon-low            Gemini 4 Neon - low reasoning effort
+gemini-4-neon-medium          Gemini 4 Neon - medium reasoning effort
+gemini-4-neon-high            Gemini 4 Neon - high reasoning effort
+gemini-4-neon-xhigh           Gemini 4 Neon - extra high reasoning effort
+gemini-4-carbon-low           Gemini 4 Carbon - low reasoning effort
+gemini-4-carbon-medium        Gemini 4 Carbon - medium reasoning effort
+gemini-4-carbon-high          Gemini 4 Carbon - high reasoning effort
+gemini-4-hydrogen-low         Gemini 4 Hydrogen - low reasoning effort
+gemini-4-hydrogen-medium      Gemini 4 Hydrogen - medium reasoning effort
+gemini-4-hydrogen-high        Gemini 4 Hydrogen - high reasoning effort
+gemini-4-hydrogen-xhigh       Gemini 4 Hydrogen - extra high reasoning effort
+gemini-pro-orchestrator-neon     Gemini Pro Orchestrator (Neon)
+gemini-pro-orchestrator-hydrogen  Gemini Pro Orchestrator (Hydrogen)
+claude-opus-5-5-low           Claude Opus 5.5 - low reasoning effort
+claude-opus-5-5-high          Claude Opus 5.5 - high reasoning effort
+claude-sonnet-5-5-low         Claude Sonnet 5.5 - low reasoning effort
+claude-sonnet-5-5-high        Claude Sonnet 5.5 - high reasoning effort

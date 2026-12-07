@@ -15,6 +15,14 @@ const DEFAULT_LABELS = {
     multi: ['多源并发', '随机并发流量，模拟真实的多来源访问节奏'],
     serial: ['单源串行', '单一来源依次演示，逐条走完整链路'],
   },
+  // 双视图（MG87）：active=近期活跃（默认），all=全部配置。
+  viewGroup: '拓扑视图',
+  views: {
+    active: ['近期活跃', '仅显示近 3 天有真实流量的来源、渠道与模型'],
+    all: ['全部配置', '显示全部已配置的来源、渠道与模型'],
+  },
+  emptyActive: '近 3 天暂无活跃流量',
+  switchAll: '查看全部配置',
   demo: '模拟演示',
   play: '播放模拟演示',
   pause: '暂停模拟演示',
@@ -32,10 +40,11 @@ const mergeLabels = override => !override ? DEFAULT_LABELS : {
   ...DEFAULT_LABELS, ...override,
   device: { ...DEFAULT_LABELS.device, ...override.device },
   modes: { ...DEFAULT_LABELS.modes, ...override.modes },
+  views: { ...DEFAULT_LABELS.views, ...override.views },
 };
 // 当前生效文案：html() 每次渲染刷新，layout/mount 与 build（经参数）共用。
 let L = DEFAULT_LABELS;
-function build(data, labelOverride) {
+function build(data, labelOverride, opts) {
  const copy = mergeLabels(labelOverride);
  const cfg=data.topology??{}, nodes=[],edges=[],routes=[];
  const add=n=>{if(!nodes.some(x=>x.id===n.id))nodes.push(n);return n.id;};
@@ -43,11 +52,60 @@ function build(data, labelOverride) {
  const agents=new Map((data.agents??[]).map(a=>[a.app,a]));
  const sources=new Map();
  // 来源节点 = app × 设备（MG29）：key 声明的 device；未声明 → unknown 泳道。
- const source=(app,device)=>{const a=agents.get(app);device=device??'unknown';const id=JSON.stringify(['source',app,device]);add({id,type:'source',app,device,label:a?.label??app,icon:a?.iconKind??(/claude/.test(app)?'claudecode':/codex/.test(app)?'codex':null)});sources.set(app,id);return id;};
+ const source=(app,device)=>{const a=agents.get(app);device=device??'unknown';const id=JSON.stringify(['source',app,device]);add({id,type:'source',app,device,label:a?.label??app,icon:a?.iconKind??(/claude/.test(app)?'claudecode':/codex/.test(app)?'codex':/antigravity/.test(app)?'gemini':null)});sources.set(app,id);return id;};
  add({id:'gateway',type:'gateway',label:'Model Gateway',image:'gateway'});
  const grouped=new Map();
  for(const g of cfg.appGroups??[]) for(const app of g.apps)grouped.set(app,g);
  const incoming=[];
+ // ── 双视图（MG87）：active=近期活跃（默认，仅窗口内有真实流量的节点入图）；all=全部配置。──
+ // 无 topologyActivity（静态演示/旧调用方）永远落 all：逐字节保持既有配置拓扑。
+ const effectiveView=(opts?.view==='active'||opts?.view==='all')?opts.view:(data?.topologyActivity?view:'all');
+ const act=effectiveView==='active'?(data.topologyActivity??{edges:[],modelsByProvider:{}}):null;
+ const normProv=id=>id==='codex-local'?'codex':id;
+ const activeDirectPairs=[],activeServedProviders=new Set(),activeModelsByProvider=new Map();
+ if(act){
+  for(const e of act.edges??[]){
+   if(e.kind==='served')activeServedProviders.add(normProv(e.providerId));
+   else if(e.kind==='observed')activeDirectPairs.push(e);
+  }
+  for(const [prov,models] of Object.entries(act.modelsByProvider??{})){
+   // codex-local 观测位并入 codex：与直连别名同口径
+   const key=normProv(prov);
+   if(!activeModelsByProvider.has(key))activeModelsByProvider.set(key,new Set());
+   for(const m of models??[])activeModelsByProvider.get(key).add(m.model);
+  }
+ }
+ const groupNode=g=>{const id=JSON.stringify(['group',g.id]);add({id,type:'group',label:g.label,image:['knowledge','automation','business'].includes(g.icon)?g.icon:'business',members:[]});return id;};
+ // F-12 精确联合路由：只记实际发生过的（来源节点 → 渠道）served 对。
+ // active 视图的网关路由据此展开，绝不与全部 incoming 来源做笛卡尔积。
+ const servedPairs=new Map();
+ if(act){
+  // F-13：直接枚举（client, device）活跃 served 边成来源节点——多设备 key 不塌缩
+  // （未活跃的设备泳道不出现），无 key 声明的流量按每条边的行设备各自成节点（不漏展开）。
+  const activeServedEdges=(act.edges??[]).filter(e=>(e.kind??'served')==='served'&&e.client&&e.providerId);
+  for(const e of activeServedEdges){
+   const client=e.client, prov=normProv(e.providerId);
+   let sid;
+   const g=grouped.get(client);
+   if(g){
+    // 分组来源：组节点只收活跃成员（去重）。
+    sid=groupNode(g);
+    const n=nodes.find(x=>x.id===sid);
+    if(!n.members.includes(client))n.members.push(client);
+   }else{
+    // 行设备优先；行无设备时回退该 app 唯一声明设备的 key，多 key 歧义则 unknown。
+    let device=e.device!=null&&e.device!==''?e.device:null;
+    if(device==null){
+     const devs=(data.keys??[]).filter(k=>k.app===client&&k.device!=null&&k.device!=='');
+     device=devs.length===1?devs[0].device:'unknown';
+    }
+    sid=source(client,device);
+   }
+   if(!servedPairs.has(prov))servedPairs.set(prov,new Set());
+   servedPairs.get(prov).add(sid);
+   if(!incoming.includes(sid))incoming.push(sid);
+  }
+ } else {
  for(const k of data.keys??[]) {
   let id;
   const directSource=(cfg.directConnections??[]).find(c=>c.app===k.app);
@@ -55,19 +113,44 @@ function build(data, labelOverride) {
   else {
    // 未归类的 key 不上拓扑：「其他应用」分组已移除。
    const g=grouped.get(k.app);
-   if(!g)continue;
-   id=JSON.stringify(['group',g.id]);add({id,type:'group',label:g.label,image:['knowledge','automation','business'].includes(g.icon)?g.icon:'business',members:[]});nodes.find(n=>n.id===id).members.push(k.app);
+   if(!g){
+    // F-14：topologyActivity 在场（双视图数据）时，未归类的闲置 key 也上 all 视图供巡检；
+    // 无 topologyActivity 的旧调用方与既有测试保持原样静默丢弃。
+    if(!data?.topologyActivity)continue;
+    id=source(k.app,k.device??'unknown');
+   } else {
+    id=groupNode(g);
+    nodes.find(n=>n.id===id).members.push(k.app);
+   }
   }
   if(!incoming.includes(id))incoming.push(id);
  }
+ }
  for(const id of incoming)edge(id,'gateway');
  for(const p of data.providers??[]) {
-  const pid=add({id:'provider:'+p.id,type:'provider',label:p.name??p.displayName??p.id,provider:p});
+  // 渠道节点带驱动图标键（icon 优先，回退 driver / type）：渲染层 logo 消费驱动元数据
+  // 活跃视图：渠道须有窗口内真实用量（模型 / served / observed 直连）才入图。
+  if(act&&!(activeModelsByProvider.get(p.id)?.size>0||activeServedProviders.has(p.id)||activeDirectPairs.some(e=>normProv(e.providerId)===p.id)))continue;
+  const pid=add({id:'provider:'+p.id,type:'provider',label:p.name??p.displayName??p.id,icon:p.icon??p.driver??p.type??null,provider:p});
   // monitor 位默认不经网关（claude 直连订阅）；routable 标记的 monitor 位
   // （dashscope /v1/embeddings）流量确实走网关，同样连线并纳入演示路由。
-  const viaGateway=!p.monitor||p.routable===true;
+  // 活跃视图再加一道：窗口内确有 served 流量才连线（纯 observed 渠道保持直连口径）。
+  const viaGateway=(!p.monitor||p.routable===true)&&(!act||activeServedProviders.has(p.id));
   if(viaGateway)edge('gateway',pid);
-  for(const m of p.models??[]){const model=typeof m==='string'?m:m.id;const mid=add({id:JSON.stringify(['model',p.id,model]),type:'model',label:model,providerId:p.id});edge(pid,mid);if(viaGateway)for(const s of incoming)routes.push({nodes:[s,'gateway',pid,mid],edges:[edge(s,'gateway'),edge('gateway',pid),edge(pid,mid)]});}
+  let entries=p.models??[];
+  if(act){
+   // 活跃视图只渲染窗口内在用的模型；未配置模型清单的监控位按实际用量透出。
+   // F-21：动态监控位（availableModels 在场 = p.models 是今日 CLI 目录而非静态白名单）
+   // 不与 p.models 求交 —— 求交会把昨日真实观测过的模型藏掉；静态模型位维持交集口径。
+   const active=activeModelsByProvider.get(p.id)??new Set();
+   const configured=(p.models??[]).map(m=>typeof m==='string'?m:m.id);
+   const dynamicMonitor=p.monitor===true&&p.availableModels!==undefined;
+   entries=dynamicMonitor?[...active]:configured.length?configured.filter(m=>active.has(m)):[...active];
+  }
+  for(const m of entries){const model=typeof m==='string'?m:m.id;const mid=add({id:JSON.stringify(['model',p.id,model]),type:'model',label:model,providerId:p.id});edge(pid,mid);
+   // F-12：active 视图网关路由只按 servedPairs 里实际发生过的（来源 → 渠道）对展开；
+   // all 视图保持既有全量 incoming 配置模拟不变。
+   if(viaGateway)for(const s of (act?(servedPairs.get(p.id)??[]):incoming))routes.push({nodes:[s,'gateway',pid,mid],edges:[edge(s,'gateway'),edge('gateway',pid),edge(pid,mid)]});}
  }
  // Fallback chains（dashboard 聚合的逐模型 chain）：模型胶囊之间的失败转投虚线弧。
  // 纯配置示意——模拟粒子永远不经过这些边，只有 hover/选中时高亮。
@@ -93,13 +176,20 @@ function build(data, labelOverride) {
    }
   }
  }
- for(const c of cfg.directConnections??[]) {
-  const sid=source(c.app,c.device),alias=c.providerId==='codex-local'?'codex':c.providerId;
+ // 直连：all=按配置声明；active=只由窗口内 observed 流量决定（frozen 且零流量的端点自动隐藏），
+ // 配置项仅用于补 collector 与设备兜底（app + providerId 匹配，含 codex-local 别名）。
+ const directPairs=act
+  ?activeDirectPairs.map(e=>({app:e.client,device:e.device,providerId:e.providerId,conf:(cfg.directConnections??[]).find(c=>c.app===e.client&&normProv(c.providerId)===normProv(e.providerId))}))
+  :(cfg.directConnections??[]).map(c=>({app:c.app,device:c.device,providerId:c.providerId,conf:c}));
+ for(const pair of directPairs){
+  const c=pair.conf,alias=normProv(pair.providerId);
+  const sid=source(pair.app,act?(pair.device??c?.device??'unknown'):pair.device);
   const pid='provider:'+alias;
-  if(!nodes.some(n=>n.id===pid))add({id:pid,type:'provider',label:alias==='claude'?'Claude':alias==='codex'?'Codex':alias,provider:{id:alias,monitor:true,models:[]}});
+  // 伪直连渠道节点与真实渠道节点同构：顶层同样带 icon 键（渲染层 logo 口径一致）
+  if(!nodes.some(n=>n.id===pid))add({id:pid,type:'provider',label:alias==='claude'?'Claude':alias==='codex'?'Codex':alias==='gemini'?'Gemini':alias,icon:alias,provider:{id:alias,icon:alias,driver:alias,monitor:true,models:[]}});
   const direct=edge(sid,pid);
   let tail=[],tailNodes=[];
-  if(c.collectorId){const cdef=(cfg.collectors??[]).find(x=>x.id===c.collectorId);if(cdef){const cid=add({id:'collector:'+cdef.id,type:'collector',label:cdef.label,image:'collector'});tail=[edge(sid,cid,'collect'),edge(cid,'gateway','collect')];tailNodes=[cid,'gateway'];}}
+  if(c?.collectorId){const cdef=(cfg.collectors??[]).find(x=>x.id===c.collectorId);if(cdef){const cid=add({id:'collector:'+cdef.id,type:'collector',label:cdef.label,image:'collector'});tail=[edge(sid,cid,'collect'),edge(cid,'gateway','collect')];tailNodes=[cid,'gateway'];}}
   const models=nodes.filter(n=>n.type==='model'&&n.providerId===alias);
   for (const m of models.length ? models : [null]) {
     const invocation = { nodes: [sid, pid, ...(m ? [m.id] : [])], edges: [direct, ...(m ? [edge(pid, m.id)] : [])] };
@@ -109,7 +199,8 @@ function build(data, labelOverride) {
   }
  }
  // 设备注册表（distribution.json v2 devices）：泳道标题 = 设备 Tag，顺序 = 注册顺序
- return {nodes,edges,routes,devices:(data.deviceRegistry??[]).map(({id,label,platform})=>({id,label,platform}))};
+ // meta：当前视图与活跃窗口口径（html/mount 与测试消费）。
+ return {nodes,edges,routes,devices:(data.deviceRegistry??[]).map(({id,label,platform})=>({id,label,platform})),meta:{view:effectiveView,windowDays:act?.windowDays??3,empty:effectiveView==='active'&&(act?.edges?.length??0)===0}};
 }
 
 let selected = null;
@@ -118,6 +209,9 @@ let scrollLeft = 0;
 // 流量演示模式：multi=多源并发随机（默认），serial=单源串行（逐个来源演示完整链路）。
 const MODES = ['multi', 'serial'];
 let mode = (() => { try { return localStorage.getItem('tp-mode') === 'serial' ? 'serial' : 'multi'; } catch { return 'multi'; } })();
+// 拓扑双视图（MG87）：active=近期活跃（默认），all=全部配置；与演示模式同存 localStorage。
+const VIEWS = ['active', 'all'];
+let view = (() => { try { return localStorage.getItem('tp-view') === 'all' ? 'all' : 'active'; } catch { return 'active'; } })();
 const CHAIN_COLORS = ['#7c5cd6', '#2e9e83', '#d97b2f', '#c94f6d', '#3d68a5'];
 // color-mix/rgba 颜色计算工具（胶囊填充等内联绘制）
 const hexRgb = h => {
@@ -287,7 +381,7 @@ function layout(graph) {
 
 function html(data, helpers = {}) {
   L = mergeLabels(helpers.labels);
-  const graph = build(data, L);
+  const graph = build(data, L, { view: helpers?.view });
   if (selected && !graph.nodes.some(n => n.id === selected)) selected = null;
   // 每条 fallback 链一个专属色：弧线、胶囊描边、胶囊内小圆点、头部图例芯片同源着色，
   // 多链共享的胶囊用圆点叠加标示（智谱 1/2 同时在两条链上）。
@@ -435,7 +529,17 @@ function html(data, helpers = {}) {
     return `<g data-tp-frame="${esc(node.id)}" data-tp-node="${esc(node.id)}"${myGlow ? ` data-tp-gf="tp-glow-${myGlow}"` : ''} role="button" tabindex="0" class="tp-node-frame tp-${node.type}${chains.length ? ' tp-model-chain' : ''}${selected === node.id ? ' tp-selected' : ''}"${frameStyle} aria-pressed="${selected === node.id}" aria-label="${esc(hover)}" opacity="${opacity(node.id)}"><title>${esc(hover)}</title>${halo}${shape}${glyph}${text}${dots}<rect class="tp-focus" x="${p.x - 2.5}" y="${p.y - 2.5}" width="${p.w + 5}" height="${p.h + 5}" rx="${rx + 2.5}"/></g>`;
   }).join('');
   const chainLegend = chainGroups.length ? `<span class="tp-chains">${chainGroups.map((g, i) => `<span class="tp-chain-chip" style="--tp-chain:${CHAIN_COLORS[i % CHAIN_COLORS.length]}" title="${esc(L.chainTip)}"><i></i>${esc(helpers.model?.(g) ?? g)}</span>`).join('')}</span>` : '';
-  return `<section class="card tp-card" aria-label="${esc(L.title)}"><div class="card-h"><h2>${esc(L.title)}</h2><div class="tp-controls">${chainLegend}<span class="tp-mode" role="group" aria-label="${esc(L.modeGroup)}">${MODES.map(v => { const [label, tip] = L.modes[v]; return `<button type="button" data-tp-mode="${v}" aria-pressed="${mode === v}" title="${esc(tip)}">${esc(label)}</button>`; }).join('')}</span><span class="tp-demo">${esc(L.demo)}</span><button data-tp-play aria-pressed="${!paused}" aria-label="${esc(paused ? L.play : L.pause)}" title="${esc(paused ? L.play : L.pause)}">${playbackIcon()}</button></div></div><div class="tp-scroll"><svg viewBox="0 0 ${width} ${height}" class="tp-svg" aria-label="${esc(L.svgLabel)}"><defs><linearGradient id="tp-region-fill" x1="0" y1="0" x2="1" y2="1"><stop stop-color="var(--accent-wash)" stop-opacity=".58"/><stop offset="1" stop-color="var(--surface)" stop-opacity=".22"/></linearGradient><filter id="tp-invert"><feColorMatrix type="matrix" values="-1 0 0 0 1  0 -1 0 0 1  0 0 -1 0 1  0 0 0 1 0"/></filter><filter id="tp-blur" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="3"/></filter>${glowDefs.join('')}${chainGroups.map((g, i) => `<marker id="tp-fb-arrow-${i}" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 .8 7 4 0 7.2z" fill="${CHAIN_COLORS[i % CHAIN_COLORS.length]}"/></marker>`).join('')}</defs>${backgrounds}${paths}${boxes}</svg></div></section>`;
+  // 双视图切换（MG87）：仅 topologyActivity 在场时渲染（静态演示/旧数据保持原样）。
+  // 复用 .tp-mode 分段按钮样式（含 aria-pressed 高亮），浅色/暗色主题自动适配。
+  const currentView = graph.meta?.view ?? 'all';
+  const viewToggle = data?.topologyActivity
+    ? `<span class="tp-mode tp-view" role="group" aria-label="${esc(L.viewGroup)}">${VIEWS.map(v => { const [label, tip] = L.views[v]; return `<button type="button" data-tp-view="${v}" aria-pressed="${currentView === v}" title="${esc(tip)}">${esc(label)}</button>`; }).join('')}</span>`
+    : '';
+  // 空窗口态：无活跃流量时不画空 SVG，给出提示与一键切换（仍是合法 HTML）。
+  const body = graph.meta?.empty === true
+    ? `<div class="tp-empty" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;min-height:280px;color:var(--muted);font-size:13px"><span>${esc(L.emptyActive)}</span><button type="button" class="tp-switch-all" data-tp-view="all" style="background:transparent;color:var(--ink-2);border:1px solid var(--hair);border-radius:6px;padding:6px 14px;cursor:pointer;font:inherit">${esc(L.switchAll)}</button></div>`
+    : `<svg viewBox="0 0 ${width} ${height}" class="tp-svg" aria-label="${esc(L.svgLabel)}"><defs><linearGradient id="tp-region-fill" x1="0" y1="0" x2="1" y2="1"><stop stop-color="var(--accent-wash)" stop-opacity=".58"/><stop offset="1" stop-color="var(--surface)" stop-opacity=".22"/></linearGradient><filter id="tp-invert"><feColorMatrix type="matrix" values="-1 0 0 0 1  0 -1 0 0 1  0 0 -1 0 1  0 0 0 1 0"/></filter><filter id="tp-blur" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="3"/></filter>${glowDefs.join('')}${chainGroups.map((g, i) => `<marker id="tp-fb-arrow-${i}" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 .8 7 4 0 7.2z" fill="${CHAIN_COLORS[i % CHAIN_COLORS.length]}"/></marker>`).join('')}</defs>${backgrounds}${paths}${boxes}</svg>`;
+  return `<section class="card tp-card" aria-label="${esc(L.title)}"><div class="card-h"><h2>${esc(L.title)}</h2><div class="tp-controls">${viewToggle}${chainLegend}<span class="tp-mode" role="group" aria-label="${esc(L.modeGroup)}">${MODES.map(v => { const [label, tip] = L.modes[v]; return `<button type="button" data-tp-mode="${v}" aria-pressed="${mode === v}" title="${esc(tip)}">${esc(label)}</button>`; }).join('')}</span><span class="tp-demo">${esc(L.demo)}</span><button data-tp-play aria-pressed="${!paused}" aria-label="${esc(paused ? L.play : L.pause)}" title="${esc(paused ? L.play : L.pause)}">${playbackIcon()}</button></div></div><div class="tp-scroll">${body}</div></section>`;
 }
 
 function mount(data, rerender) {
@@ -448,7 +552,7 @@ function mount(data, rerender) {
   const scroll = card.querySelector('.tp-scroll');
   scroll.scrollLeft = scrollLeft;
   const frames = new Map([...card.querySelectorAll('[data-tp-frame]')].map(n => [n.dataset.tpFrame, n]));
-  const paths = new Map([...svg.querySelectorAll('[data-edge]')].map(path => [path.dataset.edge, path]));
+  const paths = new Map([...(svg?.querySelectorAll('[data-edge]') ?? [])].map(path => [path.dataset.edge, path]));
   const measured = new Map([...paths].map(([id, path]) => {
     const length = path.getTotalLength();
     return [id, { ...edgeById.get(id), length, start: path.getPointAtLength(0), end: path.getPointAtLength(length), path }];
@@ -524,7 +628,7 @@ function mount(data, rerender) {
   for (const [id, node] of frames) {
     const fid = node.dataset.tpGf;
     if (!fid) continue;
-    const drops = [...svg.querySelectorAll(`#${fid} feDropShadow`)];
+    const drops = [...(svg?.querySelectorAll(`#${fid} feDropShadow`) ?? [])];
     if (drops.length) glowFilters.set(id, drops);
   }
   let cachedAccent = null;
@@ -798,9 +902,18 @@ function mount(data, rerender) {
       b.classList.toggle('on', on);
     }
   };
+  const setView = v => {
+    if ((v !== 'active' && v !== 'all') || v === view) return;
+    view = v;
+    selected = null; // 换视图重建整卡：旧选中节点在新视图可能不在图上
+    try { localStorage.setItem('tp-view', v); } catch { /* VM/隐私模式无 localStorage */ }
+    rerender();
+  };
   const click = event => {
     const modeBtn = event.target.closest('[data-tp-mode]');
     if (modeBtn) { setMode(modeBtn.dataset.tpMode); return; }
+    const viewBtn = event.target.closest('[data-tp-view]');
+    if (viewBtn) { setView(viewBtn.dataset.tpView); return; }
     const play = event.target.closest('[data-tp-play]');
     const node = event.target.closest('[data-tp-node]');
     if (play) {

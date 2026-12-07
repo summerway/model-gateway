@@ -68,6 +68,27 @@ test('probeCodexUsage: headers + happy path; 403 → auth error, never throws', 
   assert.match(denied.error, /auth failed/);
 });
 
+test('probeCodexUsage: HTTP 429 preserves valid delta seconds and HTTP-date Retry-After', async () => {
+  const clock = Date.UTC(2026, 11, 6);
+  for (const [retryAfter, expected] of [
+    ['900', 900_000],
+    ['0.0015', 2],
+    [new Date(clock + 900_000).toUTCString(), 900_000],
+    [new Date(clock - 1000).toUTCString(), 0],
+    ['invalid 900', undefined],
+    [null, undefined],
+  ]) {
+    const result = await probeCodexUsage({
+      getAccessToken: async () => 'test-token',
+      fetch: async () => new Response(null, { status: 429, headers: retryAfter === null ? {} : { 'Retry-After': retryAfter } }),
+      now: () => clock,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.status, 429);
+    assert.equal(result.retryAfterMs, expected);
+  }
+});
+
 test('probeCodexUsage: 瞬态网络错误重试一次即恢复（2026-09-25 21:26 fetch failed 回归）', async () => {
   let calls = 0;
   const fetch = async () => {
@@ -102,11 +123,13 @@ test('probeCodexUsage: HTTP 错误不重试；持续网络错误只重试一次'
   assert.match(rNet.error, /network error/);
 });
 
-test('QuotaProbe: codex snapshot quotaBase 指向 chatgpt.com（非 GLM 域）', () => {
+test('QuotaProbe: codex snapshot quotaBase 指向 chatgpt.com（非 GLM 域）', async () => {
   const probe = new QuotaProbe({
-    providers: [{ id: 'codex', type: 'codex', models: ['gpt-6-luna'] }],
+    providers: [{ id: 'codex', driver: 'codex', models: ['gpt-6-luna'] }],
     events: new EventLog(10),
   });
+  // quotaBase 由驱动模块延迟加载解析（F-05）：触发一次探测后才可见
+  await probe.tick();
   assert.equal(probe.snapshot().codex.quotaBase, 'https://chatgpt.com');
 });
 
@@ -118,7 +141,7 @@ test('QuotaProbe probes codex providers via registry tokenManager', async () => 
   };
   const registry = { get: (id) => (id === 'codex' ? { tokenManager } : null) };
   const probe = new QuotaProbe({
-    providers: [{ id: 'codex', type: 'codex', baseUrl: 'https://chatgpt.com/backend-api', models: ['gpt-6-sol'] }],
+    providers: [{ id: 'codex', driver: 'codex', baseUrl: 'https://chatgpt.com/backend-api', models: ['gpt-6-sol'] }],
     events,
     registry,
     fetch: async () => new Response(JSON.stringify(FIXTURE), { status: 200 }),
@@ -136,7 +159,7 @@ test('QuotaProbe probes codex providers via registry tokenManager', async () => 
 test('QuotaProbe codex without registry → failure, not crash', async () => {
   const events = new EventLog(20);
   const probe = new QuotaProbe({
-    providers: [{ id: 'codex', type: 'codex', models: ['gpt-6-sol'] }],
+    providers: [{ id: 'codex', driver: 'codex', models: ['gpt-6-sol'] }],
     events,
     fetch: async () => { throw new Error('must not fetch'); },
   });

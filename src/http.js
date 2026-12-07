@@ -1,6 +1,7 @@
 // http.js — gateway / ops / monitor 三层共用的 HTTP 小工具：读体、JSON/HTML 响应、
 // 鉴权 key 提取、内网判定。
 
+import { gzipSync } from 'node:zlib';
 import { UpstreamError } from './gateway/fallback/engine.js';
 
 /** 分层路由未命中哨兵：ops / monitor 路由函数返回它表示「不是本层的路径」。 */
@@ -85,21 +86,60 @@ export function readBody(req, limit = MODEL_BODY_LIMIT) {
   });
 }
 
-export function sendJson(res, status, obj, extraHeaders = null) {
-  const body = JSON.stringify(obj);
-  res.writeHead(status, {
-    'content-type': 'application/json',
-    'content-length': Buffer.byteLength(body),
-    ...(extraHeaders ?? {}),
-  });
-  res.end(body);
+// ── 看板响应 gzip（2026-12-01，docs/plan/2026-12-01-dashboard-load-perf.md P2-1）──
+// 只压控制台页面、/dashboard/assets/* 与 /internal/* 的整体响应：/v1 代理（含 SSE 透传、
+// /v1/images/generations 大图）与 Admin API 一律不压。Admin 的 internal() 内调伪 res 没有 .req，
+// 判定自然为否，不会把 gzip Buffer 交给它的 JSON.parse。
+const GZIP_MIN = 1024;
+const GZIP_MAX = 2 * 1024 * 1024;
+
+/** 请求是否接受 gzip（显式列出 gzip 且 q≠0；不按 * 推断）。 */
+export function acceptsGzip(req) {
+  const header = req?.headers?.['accept-encoding'];
+  if (!header) return false;
+  for (const part of String(header).split(',')) {
+    const [name, ...params] = part.trim().toLowerCase().split(';').map((x) => x.trim());
+    if (name !== 'gzip') continue;
+    const q = params.find((x) => x.startsWith('q='));
+    return !q || Number(q.slice(2)) > 0;
+  }
+  return false;
 }
 
-export function sendHtml(res, html) {
-  res.writeHead(200, {
+function dashboardPath(req) {
+  if (!req?.url) return false;
+  let path;
+  try { path = new URL(req.url, 'http://internal').pathname; } catch { return false; } // 与 router 同口径归一化（/internal/../v1 → /v1）
+  return path === '/' || path.startsWith('/internal/') || path.startsWith('/dashboard/assets/');
+}
+
+/** 只压文本类（JSON / HTML / JS / CSS / SVG）；PNG 等已压缩格式跳过。 */
+const compressibleType = (type) => /^(application\/json|text\/|application\/javascript|image\/svg\+xml)/.test(String(type ?? ''));
+
+/**
+ * 写整体响应；看板路径且体积在 [1KB, 2MB] 时带 Vary，客户端接受 gzip 则压缩。
+ * memo（可选，缓存条目对象）：压缩结果记在 memo.gz 上，同一缓存体只压一次。
+ */
+export function sendBody(res, status, headers, body, memo = null) {
+  const len = Buffer.byteLength(body);
+  const eligible = dashboardPath(res.req) && compressibleType(headers['content-type']) && len >= GZIP_MIN && len <= GZIP_MAX;
+  const h = eligible ? { ...headers, vary: 'Accept-Encoding' } : headers;
+  if (eligible && acceptsGzip(res.req)) {
+    const gz = memo ? (memo.gz ??= gzipSync(body)) : gzipSync(body);
+    res.writeHead(status, { ...h, 'content-encoding': 'gzip', 'content-length': gz.length });
+    return res.end(gz);
+  }
+  res.writeHead(status, { ...h, 'content-length': len });
+  return res.end(body);
+}
+
+export function sendJson(res, status, obj, extraHeaders = null) {
+  sendBody(res, status, { 'content-type': 'application/json', ...(extraHeaders ?? {}) }, JSON.stringify(obj));
+}
+
+export function sendHtml(res, html, memo = null) {
+  sendBody(res, 200, {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store', // 页面内联脚本/样式迭代频繁，避免浏览器停在旧版页
-    'content-length': Buffer.byteLength(html),
-  });
-  res.end(html);
+  }, html, memo);
 }

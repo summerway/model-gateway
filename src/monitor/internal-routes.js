@@ -6,10 +6,11 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { NOT_HANDLED, extractKey, isInternalRequest, readBody, sendJson } from '../http.js';
+import { NOT_HANDLED, extractKey, isInternalRequest, readBody, sendBody, sendJson } from '../http.js';
 import { resolveRef, providerDisplayName } from '../config.js';
 import { isCodexClient } from './codex-local.js';
 import { sourceById } from './sources/index.js';
+import { getManifest } from '../providers/index.js';
 import { validateSchema } from '../config-schema.js';
 import { isPseudoModelId } from './pricing.js';
 import { UNMARKED_CLIENT, localDay, normalizeClient } from './store.js';
@@ -21,13 +22,12 @@ const observedSchema = JSON.parse(readFileSync(new URL('../../docs/schemas/obser
 
 /** /internal/usage/daily 的 groupBy 维度 → 日聚合行字段（provider 参数对应行的 providerId）。 */
 const GROUP_DIMS = { day: 'day', kind: 'kind', client: 'client', provider: 'providerId', model: 'model', device: 'device' };
+const TOPOLOGY_ACTIVITY_DAYS = [1, 3, 7];
 
-/** 渠道归并口径：OpenAI（codex）= 经网关流量 + codex-local 订阅直连流量（Claude 的
- * observed 本就记 provider_id=claude，无此拆分）；其余 provider 原样返回，无筛选 → null。 */
-function providerScope(provider) {
-  if (!provider) return null;
-  return provider === 'codex' ? ['codex', 'codex-local'] : provider;
-}
+const defaultDailyWindow = (nowMs = Date.now()) => ({
+  from: localDay(nowMs - 369 * 24 * 60 * 60 * 1000),
+  to: localDay(nowMs),
+});
 
 const round6 = (v) => Math.round(v * 1e6) / 1e6;
 
@@ -37,6 +37,52 @@ function addLocalDays(day, n) {
   const dt = new Date(y, m - 1, d);
   dt.setDate(dt.getDate() + n);
   return localDay(dt.getTime());
+}
+
+export function buildTopologyActivity(rows, { windowDays, from, to, modelOk } = {}) {
+  const edges = new Map();
+  const models = new Map();
+  const accumulate = (groups, key, fields, { requests, tokens, records, day }) => {
+    const entry = groups.get(key);
+    if (!entry) {
+      groups.set(key, { ...fields, requests, tokens, records, lastActiveDay: day });
+      return;
+    }
+    entry.requests += requests;
+    entry.tokens += tokens;
+    entry.records += records;
+    if (day > entry.lastActiveDay) entry.lastActiveDay = day;
+  };
+  for (const row of rows) {
+    const { day, model, providerId } = row;
+    if (!providerId || !(from == null || day >= from) || !(to == null || day <= to)) continue;
+    const tokens = (row.usage?.input ?? 0) + (row.usage?.output ?? 0) + (row.usage?.cacheRead ?? 0) + (row.usage?.cacheWrite ?? 0);
+    const requests = row.requests ?? 0;
+    if (!(tokens > 0 || requests > 0)) continue;
+    const client = row.client ? normalizeClient(row.client) : null;
+    const device = row.device ?? null;
+    const kind = row.kind ?? 'served';
+    const totals = { requests, tokens, records: row.records ?? 0, day };
+    accumulate(edges, JSON.stringify([client, device, kind, providerId]), { client, device, kind, providerId }, totals);
+    if (model && !isPseudoModelId(model) && (!modelOk || modelOk(model))) {
+      accumulate(models, JSON.stringify([providerId, model]), { providerId, model }, totals);
+    }
+  }
+  const byActivity = (left, right) => right.tokens - left.tokens || right.requests - left.requests;
+  const byText = (left, right) => (left ?? '').localeCompare(right ?? '');
+  const groupedModels = new Map();
+  for (const { providerId, ...model } of models.values()) {
+    if (!groupedModels.has(providerId)) groupedModels.set(providerId, []);
+    groupedModels.get(providerId).push(model);
+  }
+  for (const entries of groupedModels.values()) entries.sort((left, right) => byActivity(left, right) || byText(left.model, right.model));
+  return {
+    windowDays, from, to,
+    edges: [...edges.values()].sort((left, right) => byActivity(left, right)
+      || byText(left.client, right.client) || byText(left.providerId, right.providerId)
+      || byText(left.device, right.device) || byText(left.kind, right.kind)),
+    modelsByProvider: Object.fromEntries(groupedModels),
+  };
 }
 
 /** 统计时间窗：today/yday 按小时桶，7d/30d 按天桶（本地时区）。导出供测试。 */
@@ -58,8 +104,40 @@ export function rangeToWindow(range, now = new Date()) {
 /**
  * @param {object} ctx — { config, catalog, displayCatalog, usageLog, pricing, keyStates, keyApps, agentEndpoints? }
  */
+/** 采集器鉴权（observed / quota 共用）：auth 层已判定（token 模式）→ 沿用其设备绑定；
+ *  legacy（IP 信任）模式按设备 keyRef / 共享 apiKeyRef 匹配。 */
+function collectorAuth(req, receiver) {
+  if (req.mgAuthorized === true || req.mgDevice !== undefined) return { ok: true, device: req.mgDevice };
+  const actual = extractKey(req);
+  const digest = v => createHash('sha256').update(v).digest();
+  const matches = (ref) => {
+    const expected = resolveRef(ref);
+    return expected && actual && timingSafeEqual(digest(expected), digest(actual));
+  };
+  const device = receiver.devices?.find((entry) => matches(entry.keyRef));
+  if (!device && !matches(receiver.apiKeyRef)) return { ok: false };
+  return { ok: true, device: device?.name };
+}
+
 export function createMonitorRoutes(ctx) {
   const { config, catalog, displayCatalog, usageLog, pricing, keyStates, keyApps } = ctx;
+  /** 渠道归并口径：驱动清单 capabilities.observed.providerScopeAliases（codex = 经网关流量 +
+   *  codex-local 订阅直连、gemini/claude 同理并归各自订阅位）；保留独立配置的渠道 ID。 */
+  function providerScope(providerId) {
+    if (!providerId) return null;
+    const configured = displayCatalog?.().providers ?? config.allProviders ?? config.providers ?? catalog?.providers ?? [];
+    const configuredIds = new Set(configured.map((p) => p.id));
+    const entry = configured.find((p) => p.id === providerId);
+    const driver = entry ? (entry.driver ?? entry.type) : (configuredIds.size === 0 ? providerId : null);
+    const aliases = driver ? getManifest(driver)?.capabilities?.observed?.providerScopeAliases : null;
+    if (!aliases || aliases.length <= 1) return providerId;
+    const expanded = [providerId];
+    for (const alias of aliases) {
+      if (alias === providerId || configuredIds.has(alias)) continue;
+      expanded.push(alias);
+    }
+    return expanded.length > 1 ? expanded : providerId;
+  }
   // Agent 映射（distribution.json）；未注入 → 空映射 + 未配置
   const agentSnap = () => ctx.agentEndpoints?.snapshot() ?? { agents: [], devices: [], source: { configured: false, version: null, loadedAt: null, stale: false, error: null } };
   const offlineAfterSec = (config.observedUsage ?? config.codexUsage)?.offlineAfterSec ?? 900;
@@ -68,26 +146,65 @@ export function createMonitorRoutes(ctx) {
     const view = buildDeviceView({ registry, presence: usageLog?.listPresence?.() ?? [], offlineAfterSec, detail });
     return { ...view, offlineAfterSec, source: agentSnap().source };
   };
+  // 看板读缓存（2026-12-01，docs/plan/2026-12-01-dashboard-load-perf.md P0-4/P1-1）：纯 TTL，不再按
+  // usageLog.revision 失效（每写一条记录就加 1，有流量时几乎不命中）。生产由 server.js 注入 15s；
+  // 缺省 0 = 不缓存（测试与嵌入场景「写后立即读」）。
+  const cacheTtlMs = Number.isFinite(ctx.cacheTtlMs) && ctx.cacheTtlMs > 0 ? ctx.cacheTtlMs : 0;
   const usageCache = new Map();
   let cachedCatalog = catalog.providers;
+  /** 有界 TTL 缓存（最多 max 条，FIFO 淘汰）：get(key, build) 命中未过期 → 旧值，否则 build() 写回。 */
+  const ttlCache = (max) => {
+    const m = new Map();
+    return (key, build) => {
+      const hit = m.get(key);
+      if (cacheTtlMs && hit && hit.until > Date.now()) return hit.value;
+      const value = build();
+      if (cacheTtlMs) {
+        m.delete(key); // 过期重算：先删再插，刷新淘汰顺序，也不误删别的热点条目
+        if (m.size >= max) m.delete(m.keys().next().value);
+        m.set(key, { value, until: Date.now() + cacheTtlMs });
+      }
+      return value;
+    };
+  };
+  // 日聚合原始行（含逐行 cost）共享：5 个 daily?groupBy= + activity 同一窗口只读一次 SQLite、计价一次。
+  // 行对象被多个请求共享，消费方只读不改。
+  const dailyCache = ttlCache(16);
+  const dailyRowsOf = (args) => dailyCache(JSON.stringify([args, pricing?.fetchedAt ?? null]), () => {
+    const costOf = pricing ? (r) => pricing.costOf(r.usage, r.model, r.upstreamModel) : () => null;
+    return usageLog.queryDaily(args).map((r) => ({ ...r, cost: costOf(r) }));
+  });
+  /** 展示口径判定（models.dev 为模型唯一权威）：名录内 / image 型（按张计价）/ 可计价的模型
+   *  才进展示位与筛选选项；伪 id（<synthetic>）与未收录 id（拼写错误/已下架，如误配期的
+   *  gpt-image-1.5）剔除。pricing 缺失或无 namesSnapshot（旧版/测试桩）时不过滤。 */
+  function displayModelFilter(pricing) {
+    const names = pricing?.namesSnapshot?.();
+    // 空名录（启动拉取失败且无缓存）同样不过滤：2026-10-30 事故 —— 空对象 truthy
+    // 穿过 !names 守卫，几乎全部模型被判「未收录」从展示位剔除，只剩 config 覆盖定价的一个
+    if (!names || !Object.keys(names).length) return () => true;
+    return (m) => m == null || (!isPseudoModelId(m) && (names[m] != null || pricing.typeFor?.(m) === 'image' || !!pricing.costFor(m, m)));
+  }
+  function topologyActivityOf(days = 3, nowMs = Date.now()) {
+    const to = localDay(nowMs);
+    const from = addLocalDays(to, -(days - 1));
+    if (!usageLog?.queryDaily) return { windowDays: days, from, to, edges: [], modelsByProvider: {} };
+    const cover = defaultDailyWindow(nowMs);
+    const rows = dailyRowsOf({ from: cover.from, to: cover.to, kind: null, client: null, provider: null, model: null, device: null });
+    return buildTopologyActivity(rows, { windowDays: days, from, to, modelOk: displayModelFilter(pricing) });
+  }
+  const keysCache = ttlCache(1);
+  let cachedKeysCatalog = catalog.providers;
+  let keysCatalogGen = 0;
+  const devicesCache = ttlCache(1);
   return async function monitorRoute(req, res, url, path) {
     if (path === '/internal/usage/observed' || path === '/internal/usage/codex') {
       if (req.method !== 'POST') return sendJson(res,405,{error:'method not allowed'});
       if (!isInternalRequest(req)) return sendJson(res,403,{error:'internal only'});
       const receiver = config.observedUsage ?? config.codexUsage;
       if (!receiver?.enabled || !usageLog) return sendJson(res,404,{error:'订阅用量接收未启用'});
-      let boundDevice = req.mgDevice;
-      if (req.mgAuthorized !== true && boundDevice === undefined) {
-        const actual = extractKey(req);
-        const digest = v => createHash('sha256').update(v).digest();
-        const matches = (ref) => {
-          const expected = resolveRef(ref);
-          return expected && actual && timingSafeEqual(digest(expected), digest(actual));
-        };
-        const device = receiver.devices?.find((entry) => matches(entry.keyRef));
-        if (!device && !matches(receiver.apiKeyRef)) return sendJson(res,401,{error:'unauthorized'});
-        boundDevice = device?.name;
-      }
+      const auth = collectorAuth(req, receiver);
+      if (!auth.ok) return sendJson(res,401,{error:'unauthorized'});
+      const boundDevice = auth.device;
       if (!req.headers['content-type']?.startsWith('application/json')) return sendJson(res,415,{error:'expected application/json'});
       // 批次仍使用各来源的旧格式；/internal/usage/codex 固定 source=codex。
       let rows;
@@ -103,21 +220,51 @@ export function createMonitorRoutes(ctx) {
       try { const imported = usageLog.importSubscription(rows); return sendJson(res,200,{accepted:rows.length,imported}); }
       catch { return sendJson(res,503,{error:'用量持久化失败，请稍后重试'}); }
     }
-    // MG27 设备心跳：设备 token（绑定设备名）/ 入网 key（待注册）/ 旧 apiKeyRef（不绑定）；只写 presence
+    // 订阅额度快照（采集器跑官方 CLI 取得；目前只有 antigravity → gemini 监控位）：纯展示，
+    // 只存最新一份，不进 QuotaProbe / 路由 / 激活
+    if (path === '/internal/usage/quota') {
+      if (req.method !== 'POST') return sendJson(res,405,{error:'method not allowed'});
+      if (!isInternalRequest(req)) return sendJson(res,403,{error:'internal only'});
+      const receiver = config.observedUsage ?? config.codexUsage;
+      if (!receiver?.enabled || !ctx.observedQuota) return sendJson(res,404,{error:'订阅额度接收未启用'});
+      const auth = collectorAuth(req, receiver);
+      if (!auth.ok) return sendJson(res,401,{error:'unauthorized'});
+      if (!req.headers['content-type']?.startsWith('application/json')) return sendJson(res,415,{error:'expected application/json'});
+      let snap, device, source;
+      try {
+        const body = JSON.parse(await readBody(req,64*1024));
+        // 额度推送源分发：驱动 observed.js 声明 supportsQuotaPush + quotaHooks
+        // （今天只有 antigravity；其他 source 一律 unknown_source）
+        source = sourceById(body?.source);
+        if (!source?.supportsQuotaPush || !source?.quotaHooks?.validateQuota) return sendJson(res,400,{error:'unknown_source'});
+        device = auth.device ?? body?.device ?? 'mac';
+        if (typeof device !== 'string' || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(device)) throw new Error('device');
+        snap = source.quotaHooks.validateQuota(body, Date.now());
+      } catch { return sendJson(res,400,{error:'无效的额度快照'}); }
+      const stored = ctx.observedQuota.set(source.quotaHooks.wireProviderId, snap, device);
+      return sendJson(res,200,{ok:true,stored});
+    }
+    // MG27 设备心跳：设备 token（绑定设备名）/ 入网 key（待注册）/ 旧 apiKeyRef（不绑定）；只写 presence。
+    // ack 附带 quotaRequests（面板按需采集指令）：只给有额度同步凭据的心跳（设备 key 或共享
+    // apiKey；入网 key 不给），且已知推送设备时只给目标设备 —— 非目标设备不消费请求，避免被
+    // 没装采集器的设备「吞」掉后干等到超时（MG61 复审）。
     if (path === '/internal/devices/heartbeat') {
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
       if (!isInternalRequest(req)) return sendJson(res, 403, { error: 'internal only' });
       const receiver = config.observedUsage ?? config.codexUsage;
       if (!receiver?.enabled || !usageLog) return sendJson(res, 404, { error: '设备心跳接收未启用' });
       let boundDevice = req.mgEnroll ? null : (req.mgDevice ?? null);
+      let canSyncUsage = req.mgAuthorized === true && !req.mgEnroll; // token 模式：采集器设备 key / 共享 apiKey
       if (req.mgAuthorized !== true && req.mgDevice === undefined && !req.mgEnroll) {
         // legacy（IP 信任）模式：auth 未预先判定，按 key 匹配
         const actual = extractKey(req);
         const digest = v => createHash('sha256').update(v).digest();
         const matches = (ref) => { const expected = resolveRef(ref); return expected && actual && timingSafeEqual(digest(expected), digest(actual)); };
         const device = receiver.devices?.find((entry) => matches(entry.keyRef));
-        if (!device && !matches(receiver.apiKeyRef) && !matches(receiver.enrollKeyRef)) return sendJson(res, 401, { error: 'unauthorized' });
+        const matchedApiKey = !device && matches(receiver.apiKeyRef);
+        if (!device && !matchedApiKey && !matches(receiver.enrollKeyRef)) return sendJson(res, 401, { error: 'unauthorized' });
         boundDevice = device?.name ?? null;
+        canSyncUsage = Boolean(device) || matchedApiKey; // 入网 key 只能注册，不触发采集
       }
       if (!req.headers['content-type']?.startsWith('application/json')) return sendJson(res, 415, { error: 'expected application/json' });
       let beat;
@@ -128,7 +275,19 @@ export function createMonitorRoutes(ctx) {
       try { saved = usageLog.upsertPresence({ uuid, device: boundDevice, payload }); }
       catch { return sendJson(res, 503, { error: '心跳持久化失败，请稍后重试' }); }
       if (saved?.ok === false) return sendJson(res, saved.reason === 'uuid_bound' ? 409 : 429, { error: saved.reason === 'uuid_bound' ? '该硬件 UUID 已绑定其他设备' : '待注册设备过多' });
-      return sendJson(res, 200, { ok: true, device: boundDevice, enrolled: boundDevice !== null });
+      // 面板按需采集指令：能同步额度的心跳才下发，且定向到推送该快照的设备（未知设备名 =
+      // legacy 共享 key 场景，保持旧行为允许下发）；claim 后等新快照或 TTL，不会重复消费
+      let quotaRequests = [];
+      if (canSyncUsage && ctx.observedQuota?.takeRequests) {
+        quotaRequests = ctx.observedQuota.takeRequests({
+          now: Date.now(),
+          filter: (id) => {
+            const target = ctx.observedQuota.sourceDevice?.(id) ?? null;
+            return !target || target === boundDevice || boundDevice === null;
+          },
+        });
+      }
+      return sendJson(res, 200, { ok: true, device: boundDevice, enrolled: boundDevice !== null, ...(quotaRequests.length ? { quotaRequests } : {}) });
     }
     // 看板设备页：注册设备 ⨝ 在场（不含 UUID 与本机路径）
     if (path === '/internal/devices' && req.method === 'GET') {
@@ -138,14 +297,22 @@ export function createMonitorRoutes(ctx) {
     }
     if (path === '/internal/keys' && req.method === 'GET') {
       if (!isInternalRequest(req)) return sendJson(res, 403, { error: 'forbidden: internal only' });
-      const clients = groupCodexClients(usageLog?.queryClients(rangeToWindow('today')) ?? []);
+      // 缓存键：目录引用（Inbox 落地/重载换新对象）+ Agent 映射加载时刻 + 本地日期 + 定价版本；变化即失效
+      const nowMs = Date.now();
+      const keysKey = `${catalog.providers === cachedKeysCatalog ? keysCatalogGen : ++keysCatalogGen}|${agentSnap().source?.loadedAt ?? ''}|${localDay(nowMs)}|${pricing?.fetchedAt ?? ''}`;
+      cachedKeysCatalog = catalog.providers;
+      return sendCachedJson(res, keysCache(keysKey, () => ({ body: JSON.stringify(keysResponse(nowMs)) })));
+    }
+    // 旧实现走 queryClients（90 天明细全表 GROUP BY + 窗口趋势），这里只需今日用量与最近使用时间（P0-2）
+    function keysResponse(nowMs) {
+      const clients = groupCodexClients(usageLog?.clientsToday?.() ?? []);
       const byClient = new Map(clients.map((c) => [c.client, c]));
       const apps = new Set(keyApps());
       const { agents, devices = [], source } = agentSnap();
       const agentOf = new Map(agents.map((a) => [a.app, a]));
       const deviceOf = new Map(devices.map((d) => [d.id, d]));
       // agent × 设备 key 的今日用量：served 记录按 key.device 归属（MG26），从日聚合按 client+device 取
-      const today = localDay(Date.now());
+      const today = localDay(nowMs);
       // 带设备的 key：最近使用按 app × device 取（同 app 多设备各一把 key，不能共用 app 级时间）
       const lastByDevice = new Map(keyStates.some((k) => k.device)
         ? (usageLog?.lastServedByClientDevice?.() ?? []).map((r) => [`${r.client}@${r.device}`, r.lastSeen]) : []);
@@ -159,7 +326,7 @@ export function createMonitorRoutes(ctx) {
           perDevice.set(id, t);
         }
       }
-      return sendJson(res, 200, {
+      return {
         agents,
         devices,
         agentSource: source,
@@ -168,6 +335,7 @@ export function createMonitorRoutes(ctx) {
           collectors: (config.topology?.collectors ?? []).map(({ id, label }) => ({ id, label })),
           directConnections: (config.topology?.directConnections ?? []).map(({ app, device, providerId, collectorId }) => ({ app, device, providerId, ...(collectorId === undefined ? {} : { collectorId }) })),
         },
+        topologyActivity: topologyActivityOf(3, nowMs),
         keys: keyStates.map((k) => ({
           ...k, agent: agentOf.get(k.app) ?? null,
           deviceInfo: k.device ? (deviceOf.get(k.device) ?? { id: k.device, label: k.device, platform: null }) : null,
@@ -177,19 +345,16 @@ export function createMonitorRoutes(ctx) {
         extraClients: clients.filter((c) => !apps.has(c.client)).map((c) => ({
           client: c.client, lastSeen: c.lastSeen, today: c.today,
         })),
-      });
+      };
     }
-/** 展示口径判定（models.dev 为模型唯一权威）：名录内 / image 型（按张计价）/ 可计价的模型
- *  才进展示位与筛选选项；伪 id（<synthetic>）与未收录 id（拼写错误/已下架，如误配期的
- *  gpt-image-1.5）剔除。pricing 缺失或无 namesSnapshot（旧版/测试桩）时不过滤。 */
-function displayModelFilter(pricing) {
-  const names = pricing?.namesSnapshot?.();
-  // 空名录（启动拉取失败且无缓存）同样不过滤：2026-10-30 事故 —— 空对象 truthy
-  // 穿过 !names 守卫，几乎全部模型被判「未收录」从展示位剔除，只剩 config 覆盖定价的一个
-  if (!names || !Object.keys(names).length) return () => true;
-  return (m) => m == null || (!isPseudoModelId(m) && (names[m] != null || pricing.typeFor?.(m) === 'image' || !!pricing.costFor(m, m)));
-}
-// 日聚合（长期保留）：from/to 本地日期 YYYY-MM-DD（缺省最近 370 天，含今天）；
+    if (path === '/internal/usage/topology-activity' && req.method === 'GET') {
+      if (!isInternalRequest(req)) return sendJson(res, 403, { error: 'forbidden: internal only' });
+      const daysParam = url.searchParams.get('days');
+      const days = daysParam === null ? 3 : TOPOLOGY_ACTIVITY_DAYS.find((value) => String(value) === daysParam);
+      if (days === undefined) return sendJson(res, 400, { error: 'days 仅支持 1/3/7' });
+      return sendJson(res, 200, topologyActivityOf(days), { 'cache-control': 'no-store' });
+    }
+    // 日聚合（长期保留）：from/to 本地日期 YYYY-MM-DD（缺省最近 370 天，含今天）；
     // 维度筛选 kind/client/provider/model/device；每行附按当前定价折算的 cost（未知定价 null）。
     // 可选 groupBy=day,kind,client,provider,model,device（逗号分隔子集，未知值 400）：按所选维度
     // 合并原始日聚合行——records/requests/usage 相加；cost 先按行折算再只累加已知定价部分，
@@ -201,13 +366,13 @@ function displayModelFilter(pricing) {
       if (!isInternalRequest(req)) return sendJson(res, 403, { error: 'forbidden: internal only' });
       if (!usageLog?.queryDaily) return sendJson(res, 200, { enabled: false });
       const day = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(v ?? '') ? v : null);
-      const nowMs = Date.now();
-      const to = day(url.searchParams.get('to')) ?? localDay(nowMs);
-      const from = day(url.searchParams.get('from')) ?? localDay(nowMs - 369 * 24 * 60 * 60 * 1000);
+      const defaults = defaultDailyWindow();
+      const to = day(url.searchParams.get('to')) ?? defaults.to;
+      const from = day(url.searchParams.get('from')) ?? defaults.from;
       if (from > to) return sendJson(res, 400, { error: 'from 晚于 to' });
       const p = (k) => url.searchParams.get(k) || null;
-      const rows = usageLog.queryDaily({ from, to, kind: p('kind'), client: p('client'), provider: providerScope(p('provider')), model: p('model'), device: p('device') });
-      const costOf = pricing ? (r) => pricing.costOf(r.usage, r.model, r.upstreamModel) : () => null;
+      const rows = dailyRowsOf({ from, to, kind: p('kind'), client: p('client'), provider: providerScope(p('provider')), model: p('model'), device: p('device') });
+      const costOf = (r) => r.cost; // 行级 cost 已在共享读取时折算（dailyRowsOf）
       // 展示口径：未收录 id（如误配期的 gpt-image-1.5）与伪 id 不进任何展示位；
       // 可计价或 image 型（按张计价）保留；真异常仍由 /internal/usage 的 pricingMissing 上报。
       const modelOk = displayModelFilter(pricing);
@@ -221,7 +386,7 @@ function displayModelFilter(pricing) {
         const rowsOut = dims.includes('model') ? merged.filter((r) => (r.tokens ?? 0) > 0) : merged;
         return sendJson(res, 200, { from, to, rows: rowsOut }, { 'cache-control': 'no-store' });
       }
-      return sendJson(res, 200, { from, to, rows: shown.map((r) => ({ ...r, cost: costOf(r) })) }, { 'cache-control': 'no-store' });
+      return sendJson(res, 200, { from, to, rows: shown.map((r) => ({ ...r })) }, { 'cache-control': 'no-store' });
     }
     // Activity（热力图与统计卡）：与 daily 相同的日期窗口默认与维度筛选。响应：
     //   { from, to, days:[{ day, tokens, cost, requests, records }], stats }
@@ -238,16 +403,15 @@ function displayModelFilter(pricing) {
       const from = day(url.searchParams.get('from')) ?? localDay(nowMs - 369 * 24 * 60 * 60 * 1000);
       if (from > to) return sendJson(res, 400, { error: 'from 晚于 to' });
       const p = (k) => url.searchParams.get(k) || null;
-      const rows = usageLog.queryDaily({ from, to, kind: p('kind'), client: p('client'), provider: providerScope(p('provider')), model: p('model'), device: p('device') });
-      const costOf = pricing ? (r) => pricing.costOf(r.usage, r.model, r.upstreamModel) : () => null;
-      return sendJson(res, 200, activityResponse(from, to, rows, costOf), { 'cache-control': 'no-store' });
+      const rows = dailyRowsOf({ from, to, kind: p('kind'), client: p('client'), provider: providerScope(p('provider')), model: p('model'), device: p('device') });
+      return sendJson(res, 200, activityResponse(from, to, rows, (r) => r.cost), { 'cache-control': 'no-store' });
     }
     // 设备状态条：每采集设备最近一条数据的时间 + 近 7 天记录数（store.queryDevices）。
     // 响应：{ devices: [{ device, kind, lastSeen, records7d }] }，按 lastSeen 降序。
     if (path === '/internal/usage/devices' && req.method === 'GET') {
       if (!isInternalRequest(req)) return sendJson(res, 403, { error: 'forbidden: internal only' });
       if (!usageLog?.queryDevices) return sendJson(res, 200, { enabled: false });
-      return sendJson(res, 200, { devices: usageLog.queryDevices() }, { 'cache-control': 'no-store' });
+      return sendCachedJson(res, devicesCache('devices', () => ({ body: JSON.stringify({ devices: usageLog.queryDevices() }) })));
     }
     if (path === '/internal/usage') {
       if (!isInternalRequest(req)) return sendJson(res, 403, { error: 'forbidden: internal only' });
@@ -265,13 +429,16 @@ function displayModelFilter(pricing) {
       const logLimit = LOG_LIMITS.includes(logLimitRaw) ? logLimitRaw : 50;
       const { from, to, unit } = rangeToWindow(range);
       if (cachedCatalog !== catalog.providers) { usageCache.clear(); cachedCatalog = catalog.providers; }
-      const cacheKey = JSON.stringify([usageLog.revision,pricing?.fetchedAt,provider,model,client,kind,status,range,logLimit,new Date(from).toDateString()]);
+      // includeClients=0：调用方不读 clients（概览「今日网关」、日志页），跳过 queryClients（P0-2）；
+      // 此时 filters.clients 只含配置声明的 app（这两处都不渲染来源下拉）
+      const includeClients = url.searchParams.get('includeClients') !== '0';
+      const cacheKey = JSON.stringify([pricing?.fetchedAt,provider,model,client,kind,status,range,logLimit,includeClients,new Date(from).toDateString()]);
       const cached = usageCache.get(cacheKey);
-      if (typeof usageLog.revision === 'number' && cached && cached.until > Date.now()) return sendUsageJson(res,cached.body);
+      if (cacheTtlMs && cached && cached.until > Date.now()) return sendUsageJson(res, cached);
       const priceOf = pricing ? (r) => pricing.costOf(r.usage, r.model, r.upstreamModel) : () => null;
       const data = usageLog.query({ provider: providers, model, client, kind, status, from, to, unit, logLimit, priceOf });
       // 来源分布：每调用方当日/累计汇总 + 窗口趋势桶（旧 UsageLog 无此方法 → null，页面降级隐藏）
-      const clients = typeof usageLog.queryClients === 'function'
+      const clients = includeClients && typeof usageLog.queryClients === 'function'
         ? usageLog.queryClients({ provider: providers, model, from, to, unit }) : null;
       // 无效名称过滤（models.dev 为名称/属性唯一权威）：①尖括号伪 id（如
       // <synthetic>，Claude Code 合成消息透传）一律剔除；②models.dev 已收录但
@@ -288,7 +455,7 @@ function displayModelFilter(pricing) {
       // 窗口无记录时回退全量，避免下拉被清空）；OpenAI（codex）按归并口径含 codex-local。
       // ② provider 选定 → 模型下拉只列该渠道模型（目录模型 ∪ 窗口实际出现）。
       const dailyRows = typeof usageLog.queryDaily === 'function'
-        ? usageLog.queryDaily({ from: localDay(Date.now() - 29 * 864e5), to: localDay(Date.now()), kind }) : [];
+        ? dailyRowsOf({ from: localDay(Date.now() - 29 * 864e5), to: localDay(Date.now()), kind }) : [];
       // 有真实用量的模型（近 30 天，tokens>0）：失败/零 token 请求的模型（如误配期
       // gpt-image-1.5 的两次 403）不进模型下拉；窗口无任何用量时回退全量
       const hasTok = (u) => u && (u.input || u.output || u.cacheRead || u.cacheWrite);
@@ -313,14 +480,17 @@ function displayModelFilter(pricing) {
       // 要隔离本地会话用「来源」筛选（codex-local-app 等）。
       let providerOptions = catList.map((p) => ({ id: p.id, name: providerDisplayName(p) }));
       if (kind && provModels.size) {
-        // kind 限定：渠道仅需窗口内有该 kind 记录（OpenAI 按 codex ∨ codex-local 判定）
-        providerOptions = providerOptions.filter((o) => o.id === 'codex'
-          ? (provModels.has('codex') || provModels.has('codex-local'))
-          : provModels.has(o.id));
+        // kind 限定：渠道仅需窗口内有该 kind 记录（OpenAI 按归并口径 codex ∨ codex-local 判定，
+        // 与 providerScope 同源：驱动 observed.providerScopeAliases）
+        providerOptions = providerOptions.filter((o) => {
+          const scope = providerScope(o.id);
+          return Array.isArray(scope) ? scope.some((pid) => provModels.has(pid)) : provModels.has(scope);
+        });
       }
       let modelOptions = [...modelsAll].filter(displayModelFilter(pricing)); // 目录声明的未收录 id 同样不进选项
       if (provider && provModels.size) {
-        const scope = provider === 'codex' ? ['codex', 'codex-local'] : [provider];
+        const rawScope = providerScope(provider);
+        const scope = Array.isArray(rawScope) ? rawScope : [rawScope];
         const set = new Set();
         for (const pid of scope) {
           for (const m of provModels.get(pid) ?? []) set.add(m);
@@ -353,13 +523,15 @@ function displayModelFilter(pricing) {
         devices: agentSnap().devices ?? [],
         ...data,
       };
-      const body = JSON.stringify(response);
-      // Bounded serialized snapshots: at most 16 × 128 KiB, no retained object graph.
-      if (typeof usageLog.revision === 'number' && Buffer.byteLength(body) <= 128*1024) {
+      const entry = { body: JSON.stringify(response) };
+      // Bounded serialized snapshots: at most 16 × 512 KiB, no retained object graph
+      // （logLimit=200 的日志页响应约 110 KiB，旧 128 KiB 上限下常被跳过）。
+      if (cacheTtlMs && Buffer.byteLength(entry.body) <= 512*1024) {
+        usageCache.delete(cacheKey);
         if (usageCache.size >= 16) usageCache.delete(usageCache.keys().next().value);
-        usageCache.set(cacheKey,{body,until:Date.now()+5000});
+        usageCache.set(cacheKey, Object.assign(entry, { until: Date.now() + cacheTtlMs }));
       }
-      return sendUsageJson(res,body);
+      return sendUsageJson(res, entry);
     }
     return NOT_HANDLED;
   };
@@ -448,14 +620,18 @@ function groupCodexClients(clients) {
   if (!local.length) return clients;
   const group = structuredClone(local[0]); group.client = 'codex-local';
   for (const c of local.slice(1)) {
-    if (Date.parse(c.lastSeen) > Date.parse(group.lastSeen)) group.lastSeen = c.lastSeen;
-    for (const key of ['today','total','totalAll']) { group[key].tokens += c[key].tokens; group[key].requests += c[key].requests; }
-    for (let i = 0; i < group.buckets.length; i++) { group.buckets[i].tokens += c.buckets[i]?.tokens ?? 0; group.buckets[i].requests += c.buckets[i]?.requests ?? 0; }
+    if (c.lastSeen && (!group.lastSeen || Date.parse(c.lastSeen) > Date.parse(group.lastSeen))) group.lastSeen = c.lastSeen;
+    for (const key of ['today','total','totalAll']) { if (!group[key] || !c[key]) continue; group[key].tokens += c[key].tokens; group[key].requests += c[key].requests; }
+    for (let i = 0; i < (group.buckets?.length ?? 0); i++) { group.buckets[i].tokens += c.buckets[i]?.tokens ?? 0; group.buckets[i].requests += c.buckets[i]?.requests ?? 0; }
   }
   return [...clients.filter(c => !isCodexClient(c.client)),group];
 }
 
-function sendUsageJson(res,body) {
-  res.writeHead(200,{'content-type':'application/json','content-length':Buffer.byteLength(body),'cache-control':'no-store'});
-  return res.end(body);
+/** 已序列化的看板 JSON（缓存命中与新算同一出口）。entry = { body, gz? }：gzip 结果记在缓存条目上只压一次。 */
+function sendCachedJson(res, entry) {
+  return sendBody(res, 200, { 'content-type': 'application/json', 'cache-control': 'no-store' }, entry.body, entry);
+}
+
+function sendUsageJson(res, entry) {
+  return sendCachedJson(res, entry);
 }

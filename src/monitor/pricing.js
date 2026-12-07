@@ -1,27 +1,29 @@
-// pricing.js — 定价查询：models.dev 原始条目（FAMILIES 跟踪的 provider 全量，含无版本别名）
-// + 计价专用补充 provider + config pricing 覆盖。与 model-guard 同源（同一 api.json），
+// pricing.js — 定价查询：models.dev 原始条目（驱动清单 modelsDevProviders 跟踪的 provider 全量，
+// 含无版本别名）+ 计价专用补充 provider + config pricing 覆盖。与 model-guard 同源（同一 api.json），
 // 但不走 classifyModel 版本过滤——比价视图只收带版本号条目，计价需要覆盖 deepseek-flash 等无版本别名。
 // 同时捕获模型输入能力（modalities.input）与模型类型（info.type，如
 // 'image'）：监控位（claude 订阅）展示用前者；后者用于计价口径 —— 图像模型
 // 按张计价、无 token 价格，属于「非 token 计费」而非「缺定价」，两者都不在
 // 代码里硬编码。模型名称与属性的单一权威 = models.dev（AGENTS.md 约定），
 // 无效名称的校验/过滤见 router.js pricingMissing。
-// claude 只做用量折价（Claude Code 会话日志同步的记录）；2026-11-11 起其展示位
-// 列表也进 model-guard 升级守护（FAMILIES 含 claude），此处的 anthropic 补充
-// provider 保留 —— 计价/名称/能力查询与升级守护各自独立取数，互不依赖。
+// 计价/名称/能力查询与 model-guard 升级守护各自独立取数，互不依赖：monitor 层
+// 只从 src/providers 驱动清单读 modelsDevProviders（含 claude 的 anthropic、gemini 的
+// google 等只计价不做升级守护的 provider），不 import src/ops（分层不变式）。
 // 成本在查询时计算（不落盘），定价更新对历史记录追溯生效。
 // 价格单位 $/Mtok（与 models.dev / config.pricing 一致）。
 
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
-import { FAMILIES, MODELS_DEV_URL } from '../ops/jobs/model-guard.js';
+import { MODELS_DEV_URL } from '../providers/shared/models-dev.js';
+import { listManifests } from '../providers/index.js';
 
 const REFRESH_MS = 24 * 60 * 60 * 1000;
 // 拉取失败后的快速重试间隔（主定时器仍是 24h）：2026-10-30 事故 —— 启动时
 // models.dev 瞬时不可达，空名录剔掉了几乎全部展示模型，而下次重试要等 24h。
 const RETRY_MS = 10 * 60 * 1000;
 
-// 计价专用补充 provider：FAMILIES 之外、只取价格不做升级守护的 models.dev provider。
-const EXTRA_PRICING_PROVIDERS = ['anthropic'];
+// 主源 provider 清单来自 src/providers 驱动清单（listManifests）的 modelsDevProviders：
+// glm→zai/zhipuai、deepseek、openai（openai/codex 双 driver 同源）、claude→anthropic、
+// gemini→google、dashscope→alibaba —— 零硬编码，新驱动接入计价无需改这里。
 
 /** 伪模型 id（非真实可计费模型）：形如 "<synthetic>" 的尖括号占位符 ——
  *  Claude Code 会话日志里 CLI 合成消息的 model 字段，经 claude-usage-sync
@@ -122,29 +124,41 @@ export class PricingStore {
       const types = new Map();
       const names = new Map();
       const limits = new Map();
-      // FAMILIES 跟踪的 provider + 计价专用补充 provider 直取原始 models：
-      // 带 cost 的条目全收，不做版本/档次归类（deepseek-flash 等别名也是真实计价对象）。
-      const provIds = new Set([...Object.values(FAMILIES).map((c) => c.modelsdev), ...EXTRA_PRICING_PROVIDERS]);
-      for (const provId of provIds) {
+      // 驱动清单跟踪的主 provider（modelsDevProviders）+ 套餐补充源（planModelsDevProviders）
+      // 直取原始 models：带 cost 的条目全收，不做版本/档次归类（deepseek-flash 等别名也是真实计价
+      // 对象）。随后从套餐源（如 zai-coding-plan）补录主源未收录的模型名/输入能力/类型/上下文
+      // 上限（绝不覆盖主源已有条目，也不把 0/0 写入 byModel）。
+      const manifests = listManifests();
+      const primaryIds = new Set(manifests.flatMap((m) => m.modelsDevProviders ?? []));
+      const planIds = [...new Set(manifests.flatMap((m) => m.planModelsDevProviders ?? []))]
+        .filter((id) => !primaryIds.has(id));
+      const ingest = (provId, { onlyMissing = false } = {}) => {
         const models = apiJson?.[provId]?.models ?? {};
         for (const [mid, info] of Object.entries(models)) {
           // 输入能力与计费独立：无价条目也可能带 modalities
           const inputMods = info?.modalities?.input;
-          if (Array.isArray(inputMods) && inputMods.length) mods.set(mid, inputMods.slice());
+          if (Array.isArray(inputMods) && inputMods.length && (!onlyMissing || !mods.has(mid))) {
+            mods.set(mid, inputMods.slice());
+          }
           // 模型类型全量收录（无价图像模型也要可识别为「按张计费」）
-          if (typeof info?.type === 'string' && info.type) types.set(mid, info.type);
+          if (typeof info?.type === 'string' && info.type && (!onlyMissing || !types.has(mid))) {
+            types.set(mid, info.type);
+          }
           // 展示名全量收录（与类型同口径：无价条目也要能叫出名字）
-          if (typeof info?.name === 'string' && info.name) names.set(mid, info.name);
+          if (typeof info?.name === 'string' && info.name && (!onlyMissing || !names.has(mid))) {
+            names.set(mid, info.name);
+          }
           // 上下文/输出上限（models.dev limit，$/元数据基线；带或不带价均可存在）
           const lim = info?.limit;
-          if (Number.isFinite(lim?.context) || Number.isFinite(lim?.output)) {
+          if ((Number.isFinite(lim?.context) || Number.isFinite(lim?.output)) && (!onlyMissing || !limits.has(mid))) {
             limits.set(mid, {
               ...(Number.isFinite(lim.context) ? { context: lim.context } : {}),
               ...(Number.isFinite(lim.output) ? { output: lim.output } : {}),
             });
           }
           const cost = info?.cost ?? {};
-          if (!cost.input && !cost.output) continue; // 无 token 计费信息（如按张计价的图像模型）
+          if (!cost.input && !cost.output) continue; // 无 token 计费信息（如按张计价的图像模型或 0/0 套餐条目）
+          if (onlyMissing && flat.has(mid)) continue;
           flat.set(mid, {
             input: cost.input || 0,
             output: cost.output || 0,
@@ -152,7 +166,9 @@ export class PricingStore {
             cacheWrite: cost.cache_write || 0,
           });
         }
-      }
+      };
+      for (const provId of primaryIds) ingest(provId, { onlyMissing: false });
+      for (const provId of planIds) ingest(provId, { onlyMissing: true });
       this.byModel = flat;
       this.modalities = mods;
       this.types = types;

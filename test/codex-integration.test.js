@@ -17,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequestHandler } from '../src/gateway/router.js';
 import { createProviderRegistry } from '../src/gateway/providers/registry.js';
+import { TokenManager } from '../src/gateway/providers/codex/token-manager.js';
 import { EventLog } from '../src/events.js';
 
 // ── 测试用 JWT（accountId=acct-int）──
@@ -67,6 +68,35 @@ function codexProviders() {
     id: 'codex-main', type: 'codex', baseUrl: null, apiKeyRef: null, models: ['gpt-6-sol', 'gpt-6-luna'],
   }];
 }
+
+test('OAuth registry snapshots pending providers and initializes each runtime once', async (t) => {
+  const secretsDir = await makeSecretsDir({ expires: Date.now() + 3600000 });
+  t.after(() => fs.rm(secretsDir, { recursive: true, force: true }));
+  const [provider] = codexProviders();
+  const models = provider.models;
+  let runtimeCreations = 0;
+  Object.defineProperty(provider, 'models', { get() { runtimeCreations++; return models; } });
+  const load = t.mock.method(TokenManager.prototype, 'load');
+  const registry = createProviderRegistry({ secretsDir, config: { providers: [provider] } });
+  assert.deepEqual(registry.snapshot(), {
+    'codex-main': { id: 'codex-main', healthy: false, reason: 'not initialized' },
+  });
+
+  const first = registry.init();
+  const second = registry.init();
+  assert.equal(first, second);
+  assert.deepEqual(registry.snapshot(), {
+    'codex-main': { id: 'codex-main', healthy: false, reason: 'initializing' },
+  });
+  await Promise.all([first, second]);
+  const runtime = registry.get('codex-main');
+  assert.equal(runtime.loaded, true);
+  assert.deepEqual(registry.snapshot()['codex-main'], runtime.status());
+  await registry.init();
+  assert.equal(registry.get('codex-main'), runtime);
+  assert.equal(runtimeCreations, 1);
+  assert.equal(load.mock.callCount(), 1);
+});
 
 /** 组装网关（registry + handler + http server）。fetchImpl 走 codex 模块级注入。 */
 async function startGateway({ providers, secretsDir, fetchImpl }) {
@@ -206,20 +236,31 @@ test('integration: /v1/responses 透传 codex 会话粘性头到 backend', async
     fetchImpl: codexFetch(async (url, init) => {
       captured = init.headers;
       const sse = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_s","status":"completed","output":[]}}\n\n';
-      return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      return new Response(sse, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream', 'x-codex-turn-state': 'turn-state-9' },
+      });
     }),
   });
   try {
     const resp = await call(gw.url, '/v1/responses', {
       method: 'POST',
       body: { model: 'gpt-6-sol', input: 'x', stream: true, prompt_cache_key: 'sess-9' },
-      headers: { 'session-id': 'sess-9', 'thread-id': 'sess-9', 'x-codex-window-id': 'sess-9:0' },
+      headers: {
+        'session-id': 'sess-9',
+        'thread-id': 'sess-9',
+        'x-codex-window-id': 'sess-9:0',
+        'x-codex-turn-state': 'turn-state-8',
+      },
     });
     assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get('x-codex-turn-state'), 'turn-state-9');
     await resp.text();
     assert.equal(captured['session-id'], 'sess-9');
+    assert.equal(captured.session_id, 'sess-9');
     assert.equal(captured['thread-id'], 'sess-9');
     assert.equal(captured['x-codex-window-id'], 'sess-9:0');
+    assert.equal(captured['x-codex-turn-state'], 'turn-state-8');
     assert.notEqual(captured.Authorization, 'Bearer gw-key');
   } finally {
     gw.server.close();
@@ -332,6 +373,39 @@ test('integration: codex unhealthy（secrets 缺失）→ fallback 链跳过 cod
     gw.server.close();
     backup.server.close();
   }
+});
+
+test('integration: dropping a missing Codex seed heals the next chat request', async (t) => {
+  const secretsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mg-empty-'));
+  t.after(() => fs.rm(secretsDir, { recursive: true, force: true }));
+  let headers;
+  const gw = await startGateway({
+    providers: codexProviders(),
+    secretsDir,
+    fetchImpl: codexFetch(async (_url, init) => {
+      headers = init.headers;
+      return new Response(RESPONSES_SSE, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }),
+  });
+  t.after(() => gw.server.close());
+  const runtime = gw.registry.get('codex-main');
+  assert.equal(runtime.healthy(), false);
+  assert.equal(runtime.generation, 0);
+
+  await fs.writeFile(path.join(secretsDir, 'codex.json'), JSON.stringify({
+    type: 'oauth', access: 'access.account-b', refresh: 'rt.account-b', expires: Date.now() + 3600_000,
+    accountId: 'acct-b',
+  }), { mode: 0o600 });
+  const response = await call(gw.url, '/v1/chat/completions', {
+    method: 'POST',
+    body: { model: 'gpt-6-sol', messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).choices[0].message.content, 'Hello');
+  assert.equal(headers.Authorization, 'Bearer access.account-b');
+  assert.equal(headers['chatgpt-account-id'], 'acct-b');
+  assert.equal(runtime.healthy(), true);
+  assert.equal(runtime.generation, 1);
 });
 
 test('integration: codex 429 → fallback 切换但不标记 unhealthy（临时额度耗尽）', async () => {

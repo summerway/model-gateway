@@ -11,6 +11,13 @@ import { AdminError } from './errors.js';
 const hash = text => createHash('sha256').update(text).digest('hex');
 const escape = value => value.replace(/~/g, '~0').replace(/\//g, '~1');
 const envRef = value => typeof value === 'string' && value.startsWith('env:');
+const hotProviderFields = new Set([
+  'models', 'fallbackModelMap', 'displayName', 'plan', 'badge', 'desc',
+]);
+const isHotProviderPath = (path, providers) => {
+  const match = /^\/providers\/(0|[1-9]\d*)\/([^/]+)(?:\/|$)/.exec(path);
+  return match !== null && Array.isArray(providers) && Number(match[1]) < providers.length && hotProviderFields.has(match[2]);
+};
 
 export function redactConfig(value, path = '') {
   if (Array.isArray(value)) return value.map((v, i) => redactConfig(v, `${path}/${i}`));
@@ -56,22 +63,28 @@ export class ConfigChanges {
     return { configPath: this.configPath, format, writable };
   }
 
+  readRaw(text = readFileSync(this.configPath, 'utf8')) {
+    return extname(this.configPath) === '.json' ? JSON.parse(text) : parseYaml(text);
+  }
+
   preview(body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new AdminError(400, 'patch_invalid', 'Expected a patch request object');
     const { patch, reason } = body;
     if (reason !== undefined && typeof reason !== 'string') throw new AdminError(400, 'patch_invalid', 'reason must be a string');
     const before = readFileSync(this.configPath, 'utf8');
-    const raw = extname(this.configPath) === '.json' ? JSON.parse(before) : parseYaml(before);
+    const raw = this.readRaw(before);
     const next = applyPatch(raw, patch);
     checkSecrets(next);
-    try { validateConfig(next, { source: this.configPath }); }
+    try { validateConfig(structuredClone(next), { source: this.configPath }); }
     catch (error) { throw new AdminError(422, 'config_invalid', error.message); }
-    const restartRequired = patch.some(op => op.op !== 'test' && [op.path, ...(op.op === 'move' ? [op.from] : [])].some(p => p !== '/providers' && !p.startsWith('/providers/')));
+    const restartRequired = patch.some(op => op.op !== 'test' && (
+      !isHotProviderPath(op.path, raw.providers) || (op.op === 'move' && !isHotProviderPath(op.from, raw.providers))
+    ));
     const changeId = randomUUID();
     const expires = this.now() + 15 * 60 * 1000;
     for (const [id, p] of this.previews) if (p.expires <= this.now()) this.previews.delete(id);
     const diff = differences(redactConfig(raw), redactConfig(next));
-    const warnings = restartRequired ? ['Only providers reload immediately; other changes require a restart.'] : [];
+    const warnings = restartRequired ? ['Changes outside hot-reloaded fields on existing providers require a restart.'] : [];
     this.previews.set(changeId, { before: hash(before), next, reason, restartRequired, expires, paths: patch.map(op => op.path) });
     return { changeId, diff, warnings, restartRequired, expiresAt: new Date(expires).toISOString() };
   }

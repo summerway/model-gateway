@@ -20,6 +20,7 @@ process.env.MG13_DEVICE = 'test-device';
 process.env.MG13_OLD = 'test-old';
 const tokenConfig = (dashboard = true) => ({
   gateway: { keys: [], adminKeyRef: 'env:MG13_ADMIN' },
+  providers: [{ id: 'claude', driver: 'claude' }, { id: 'gemini', driver: 'gemini' }, { id: 'gemini-alt', driver: 'gemini' }],
   dashboard: dashboard ? { accessKeyRef: 'env:MG13_ACCESS' } : {},
   observedUsage: { enabled: true, apiKeyRef: 'env:MG13_OLD', devices: [{ name: 'mac-mini', keyRef: 'env:MG13_DEVICE' }] },
 });
@@ -93,6 +94,20 @@ test('device tokens bind observed device, restrict paths and accept the old alia
   assert.equal((await post('test-admin', 'admin-device')).status, 200);
   assert.equal(gw.imported.at(-1).device, 'admin-device');
   assert.equal((await gw.get('/internal/quota', { headers: bearer('test-old') })).status, 403);
+  // gemini 激活拉模式：采集器 key 可领取/回报，claude claim 仍需 admin key，非 POST 不放行
+  assert.equal(gw.auth.gateInternal(request('POST', bearer('test-device')), '/internal/activator/gemini/claim').ok, true);
+  assert.equal(gw.auth.gateInternal(request('POST', bearer('test-device')), '/internal/activator/gemini/result').ok, true);
+  assert.equal(gw.auth.gateInternal(request('POST', bearer('test-old')), '/internal/activator/gemini/claim').ok, true, '旧口也能领');
+  assert.equal(gw.auth.gateInternal(request('POST', bearer('test-device')), '/internal/activator/claude/claim').ok, false, 'claude sidecar 仍需 admin key');
+  assert.equal(gw.auth.gateInternal(request('GET', bearer('test-device')), '/internal/activator/gemini/claim').ok, false, 'GET 不放行');
+  assert.equal(gw.auth.gateInternal(request('POST', bearer('wrong')), '/internal/activator/gemini/claim').status, 401, '错 key 拒绝');
+  assert.deepEqual(gw.auth.gateInternal(request('POST', bearer('test-admin')), '/internal/activator/unknown/claim'), { ok: true, authRole: 'admin' });
+  assert.equal(gw.auth.gateInternal(request('POST', bearer('test-device')), '/internal/activator/unknown/claim').status, 403);
+  assert.equal(gw.auth.gateInternal(request('POST', bearer('test-device')), '/internal/activator/claude/claim').status, 403);
+  for (const providerId of ['gemini', 'gemini-alt']) {
+    assert.deepEqual(gw.auth.gateInternal(request('POST', bearer('test-device')), `/internal/activator/${providerId}/claim`),
+      { ok: true, authRole: 'collector', device: 'mac-mini' });
+  }
 });
 
 test('legacy device tokens still require a private address and bind the device', async (t) => {
@@ -120,6 +135,8 @@ test('login cookie permits reads and Inbox POST only; logout and invalid session
   assert.equal((await gw.get('/internal/quota', { method: 'POST', headers: { cookie } })).status, 403);
   assert.equal((await gw.get('/internal/usage/observed', { method: 'POST', headers: { cookie } })).status, 403);
   assert.deepEqual(gw.auth.gateInternal(request('POST', { cookie }), '/internal/inbox/apply'), { ok: true });
+  // MG61 会话可置位「按需采集」请求（真动作在 ops 路由层验 CSRF / 同源）
+  assert.deepEqual(gw.auth.gateInternal(request('POST', { cookie }), '/internal/usage/quota/request'), { ok: true });
   for (const method of ['PUT', 'DELETE', 'PATCH']) assert.equal(gw.auth.gateInternal(request(method, { cookie }), '/internal/inbox/apply').status, 403);
   assert.equal(gw.auth.gateInternal(request('POST', { cookie }), '/internal/inbox-evil').status, 403);
   const tampered = cookie.slice(0, -1) + (cookie.endsWith('0') ? '1' : '0');
@@ -202,6 +219,14 @@ test('dashboard.public opens pages and reads; Inbox POST only from private origi
   assert.equal(inbox({ 'x-real-ip': '192.168.1.20' }).ok, true);
   assert.equal(inbox({}).ok, true);
   assert.equal(inbox({ 'x-real-ip': '203.0.113.9' }).ok, false);
+  // MG61 面板按需采集 POST：与 Inbox 同边界 —— 公网免登录也放，但只限内网来源
+  const quotaReq = (ip) => proxied.auth.gateInternal(request('POST', ip ? { 'x-real-ip': ip } : {}, '172.18.0.5'), '/internal/usage/quota/request');
+  assert.equal(quotaReq('192.168.1.20').ok, true);
+  assert.equal(quotaReq(null).ok, true);
+  assert.equal(quotaReq('203.0.113.9').ok, false);
+  // 采集器/入网凭据无会话：仍拒（不能自己触发按需采集调度）
+  assert.equal(proxied.auth.gateInternal(request('POST', bearer('test-device'), '172.18.0.5'), '/internal/usage/quota/request').status, 403);
+  assert.equal(proxied.auth.gateInternal(request('POST', bearer('test-old'), '172.18.0.5'), '/internal/usage/quota/request').status, 403);
   const force = (ip) => proxied.auth.gateInternal({ ...request('GET', { 'x-real-ip': ip }, '172.18.0.5'), url: '/internal/dashboard?force=all' }, '/internal/dashboard');
   assert.equal(force('192.168.1.20').ok, true);
   assert.equal(force('203.0.113.9').ok, false);
@@ -209,7 +234,58 @@ test('dashboard.public opens pages and reads; Inbox POST only from private origi
   const direct = await gateway(t, config, { remote: '203.0.113.1' });
   assert.equal(direct.auth.gateInternal(request('POST', { 'x-real-ip': '10.0.0.1' }, '203.0.113.1'), '/internal/inbox/apply').ok, false);
   assert.equal((await direct.get('/')).status, 200);
-  assert.throws(() => validateConfig({ gateway: { keys: ['k'] }, providers: [{ id: 'p', type: 'openai', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:X', models: ['m'] }], jobs: { activate: { enabled: false } }, dashboard: { public: 'yes' } }), /dashboard.public/);
+  assert.throws(() => validateConfig({ gateway: { keys: ['k'] }, providers: [{ id: 'p', driver: 'openai', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:X', models: ['m'] }], jobs: { activate: { enabled: false } }, dashboard: { public: 'yes' } }), /dashboard.public/);
+});
+
+test('dashboard.public="private" allows pages and reads only from private/WireGuard origins', async (t) => {
+  const config = { ...tokenConfig(false), dashboard: { public: 'private' } };
+  // 反代内网（172.18.0.5）：按 X-Real-IP 判定真实来源
+  const proxied = await gateway(t, config, { remote: '172.18.0.5' });
+  assert.equal((await proxied.get('/', { headers: { 'x-real-ip': '192.168.1.20' } })).status, 200);
+  assert.equal((await proxied.get('/internal/dashboard', { headers: { 'x-real-ip': '192.168.1.20' } })).status, 200);
+  // 反代后公网来源：页面 403、只读 API 401
+  assert.equal((await proxied.get('/', { headers: { 'x-real-ip': '203.0.113.9' } })).status, 403);
+  assert.equal((await proxied.get('/internal/quota', { headers: { 'x-real-ip': '203.0.113.9' } })).status, 401);
+  // 反代且无 X-Real-IP（局域网直连经内网代理）：放行
+  assert.equal((await proxied.get('/')).status, 200);
+  assert.equal((await proxied.get('/internal/dashboard')).status, 200);
+  // Admin API 永远需要 admin key
+  assert.equal((await proxied.get('/admin/v1/status', { headers: { 'x-real-ip': '192.168.1.20' } })).status, 401);
+  // Cloudflare 隧道等链路不带 X-Real-IP：看 CF-Connecting-IP / X-Forwarded-For，任一跳为公网即拒（2026-12-01 线上实测漏放）
+  assert.equal((await proxied.get('/internal/quota', { headers: { 'cf-connecting-ip': '203.0.113.9' } })).status, 401);
+  assert.equal((await proxied.get('/internal/quota', { headers: { 'x-forwarded-for': '203.0.113.9, 172.18.0.1' } })).status, 401);
+  assert.equal((await proxied.get('/', { headers: { 'x-forwarded-for': '10.0.0.1, 203.0.113.9' } })).status, 403, '伪造内网首跳不能放行');
+  assert.equal((await proxied.get('/internal/dashboard', { headers: { 'x-forwarded-for': '192.168.1.20' } })).status, 200);
+  // 公开档（true）不受影响；但 Inbox POST 的内网判定同样看这些头
+  const open = await gateway(t, { ...tokenConfig(false), dashboard: { public: true } }, { remote: '172.18.0.5' });
+  assert.equal((await open.get('/internal/quota', { headers: { 'cf-connecting-ip': '203.0.113.9' } })).status, 200);
+  assert.equal(open.auth.gateInternal(request('POST', { 'cf-connecting-ip': '203.0.113.9' }, '172.18.0.5'), '/internal/inbox/apply').ok, false);
+
+  // 直连 WireGuard 网段（10.8.0.2）：放行
+  const wg = await gateway(t, config, { remote: '10.8.0.2' });
+  assert.equal((await wg.get('/internal/dashboard')).status, 200);
+
+  // 直连公网（203.0.113.1）：拒绝，且不采信伪造的 X-Real-IP
+  const direct = await gateway(t, config, { remote: '203.0.113.1' });
+  assert.equal((await direct.get('/')).status, 403);
+  assert.equal((await direct.get('/', { headers: { 'x-real-ip': '10.0.0.1' } })).status, 403);
+  assert.equal((await direct.get('/internal/dashboard', { headers: { 'x-real-ip': '10.0.0.1' } })).status, 401);
+
+  // 带 accessKeyRef：公网来源访问 / 重定向到 /login，内网来源免登录
+  const withKey = await gateway(t, { ...tokenConfig(true), dashboard: { accessKeyRef: 'env:MG13_ACCESS', public: 'private' } }, { remote: '172.18.0.5' });
+  const pubRes = await withKey.get('/', { headers: { 'x-real-ip': '203.0.113.9' } });
+  assert.equal(pubRes.status, 302);
+  assert.match(pubRes.headers.get('location'), /^\/login\b/);
+  assert.equal((await withKey.get('/', { headers: { 'x-real-ip': '192.168.1.20' } })).status, 200);
+
+  // validateConfig 与 schema 接受 'private'，拒绝 'lan'
+  const base = { gateway: { keys: ['k'] }, providers: [{ id: 'p', driver: 'openai', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:X', models: ['m'] }], jobs: { activate: { enabled: false } } };
+  assert.equal(validateConfig({ ...base, dashboard: { public: 'private' } }).dashboard.public, 'private');
+  assert.throws(() => validateConfig({ ...base, dashboard: { public: 'lan' } }), /dashboard\.public/);
+  const example = parseYaml(readFileSync(new URL('../config/config.example.yaml', import.meta.url), 'utf8'));
+  const schema = loadConfigSchema();
+  assert.deepEqual(validateSchema(schema, { ...example, dashboard: { public: 'private' } }), []);
+  assert.ok(validateSchema(schema, { ...example, dashboard: { public: 'lan' } }).some((e) => e.startsWith('$.dashboard.public')));
 });
 
 test('health is public in both modes and reads package version', async (t) => {
@@ -273,7 +349,7 @@ test('server startup records exactly one legacy security event', { timeout: 1500
 
 test('auth configuration survives normalization and rejects malformed refs and devices', () => {
   const example = parseYaml(readFileSync(new URL('../config/config.example.yaml', import.meta.url), 'utf8'));
-  const raw = { ...example, ...tokenConfig(), gateway: { ...example.gateway, adminKeyRef: 'env:MG13_ADMIN' } };
+  const raw = { ...example, ...tokenConfig(), providers: example.providers, gateway: { ...example.gateway, adminKeyRef: 'env:MG13_ADMIN' } };
   const out = validateConfig(raw);
   assert.equal(out.gateway.adminKeyRef, raw.gateway.adminKeyRef);
   assert.deepEqual(out.dashboard, raw.dashboard);

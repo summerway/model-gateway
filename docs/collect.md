@@ -98,13 +98,26 @@ model-gateway collect uninstall --print
 
 `--print` 只打印文件内容和安装/卸载命令，不写文件、不执行服务命令。卸载会先停止定时任务再删除服务文件，保留环境文件、日志和游标。
 
-默认会话目录是 `~/.claude/projects`、`~/.codex/sessions`（Windows 按本机路径规则拼接）。可用 `CLAUDE_PROJECTS_DIR`、`CODEX_SESSION_DIR` 覆盖。游标位于 `$XDG_STATE_HOME/model-gateway`（Linux/macOS 缺省 `~/.local/state/model-gateway`），Windows 为 `%LOCALAPPDATA%\model-gateway\state`（缺省用户目录下 `AppData\Local`）；`USAGE_SYNC_STATE_DIR` 优先覆盖。服务日志目录由安装时的状态目录确定。旧的 `CODEX_USAGE_SYNC_KEY` 和 `CODEX_USAGE_STATE_FILE` 仍兼容。
+默认会话目录是 `~/.claude/projects`、`~/.codex/sessions`、`~/.gemini/antigravity-cli/conversations`（Windows 按本机路径规则拼接）。可用 `CLAUDE_PROJECTS_DIR`、`CODEX_SESSION_DIR`、`ANTIGRAVITY_CONVERSATIONS_DIR` 覆盖。游标位于 `$XDG_STATE_HOME/model-gateway`（Linux/macOS 缺省 `~/.local/state/model-gateway`），Windows 为 `%LOCALAPPDATA%\model-gateway\state`（缺省用户目录下 `AppData\Local`）；`USAGE_SYNC_STATE_DIR` 优先覆盖。服务日志目录由安装时的状态目录确定。旧的 `CODEX_USAGE_SYNC_KEY` 和 `CODEX_USAGE_STATE_FILE` 仍兼容。
 
 每个来源每批最多 500 条，`--once` 会连续提交，直到一轮所有来源都不足 500 条才退出；任一来源失败时仍尝试其他来源，然后以退出码 1 结束。无 `--once` 时为常驻循环，正常每 5 分钟扫描，满批后约 1 秒继续，失败按 30 秒至 30 分钟退避。读取进度只在网关完整确认后保存；重传由接收端按事件 id 幂等处理，同一 Claude 消息多行计数取最大值。
 
-只读 token 计数、时间、模型和客户端类别，不上传对话正文和凭据。Claude Code 仅上报 `claude-*`，Codex 仅上报官方订阅会话；通过网关的流量由 served 记账，避免重复计量。observed 没有可靠请求数、耗时和成功率，页面显示“未提供”；成本只是按 API 定价折算的等值估算。页面刷新和采集同步不会发起模型生成请求。
+只读 token 计数、时间、模型和客户端类别，不上传对话正文和凭据。Claude Code 仅上报 `claude-*`，Codex 仅上报官方订阅会话，Antigravity 仅上报 `gemini-*`；通过网关的流量由 served 记账，避免重复计量。observed 没有可靠请求数、耗时和成功率，页面显示“未提供”；成本只是按 API 定价折算的等值估算。页面刷新和采集同步不会发起模型生成请求。
 
 已有 Mac LaunchAgent 可继续使用 `scripts/mac-usage-sync.js`：参数仍兼容，默认设备名保持 `mac`，只在显式传入 `--env-file` 时读取环境文件。迁移到新定时服务时先停用旧 LaunchAgent，保留原游标即可续传。
+
+## Antigravity CLI（Gemini 订阅）
+
+Gemini 订阅（Code Assist）不走网关，本机 `agy` 的用量从 `~/.gemini/antigravity-cli/conversations/<会话>.db` 导入，与 Claude/Codex 同为 observed 卡片。接线归 gemini 驱动声明：会话库解析在 `src/monitor/antigravity-local.js`，由 `src/providers/gemini/observed.js` 声明并经 `src/monitor/sources/index.js` 注册；额度推送由驱动的 `quotaHooks`（CLI 路径 / 登录日志 / 钥匙串 / 抓取函数）描述，采集器经 `quotaPushSources()` 取接线，不 import 厂商实现。委托激活走通用 `/internal/activator/:providerId/{claim,result}` 通道：目标驱动默认 `gemini`，`ANTIGRAVITY_PROVIDER_ID` 可换（换目标时同步检查网关侧 `jobs.activate.geminiModel`）；`ANTIGRAVITY_ACTIVATION=0` 关闭采集器侧执行；`ANTIGRAVITY_MODELS_INTERVAL_SEC` 控制 `agy models` 列表发现节奏（缺省 7200，最小 300，列表缓存在状态目录 `antigravity-models.json`）。要点：
+
+- 会话库为每会话一库的 SQLite；`gen_metadata` 的 protobuf blob 只取 usage、responseId、模型字段，时间由 `steps` 表按 responseId 回填（1.1.x 起生成行内不再带逐条时间戳）。字段号是逆向得到的内部格式，解析按字段号容错读取，CLI 升级导致形状变化时只跳过受影响的行，不会中断采集。
+- input 不含每会话固定约 1.5k 的系统提示计数；thinking 并入输出；没有 cacheWrite，记 0。
+- 服务档后缀（`tiered-high/medium/low/base`、`trial`）归一到 models.dev 计价 id，原始 id 存 `upstreamModel`。
+- **订阅额度（5 小时 / 本周）**：采集器每 15 分钟跑一次官方 CLI `agy -p /usage --output-format json`（0 token、不建会话，冷启动约 8 秒），把 Gemini 组的 `5h` / `weekly` 两个窗口（`remaining_fraction` → 已用百分比、`reset_time` → 重置时间）推到 `/internal/usage/quota`，看板 Gemini 卡片与 GPT/Claude 同样显示进度条；同组「Claude and GPT models」（Antigravity 内第三方模型）作次级明细。额度按 token 成本折算消耗，只能看百分比，不能与 token 数换算；`reset_time` 为 1970 表示该窗口尚未开始计时。不读 OAuth token、不访问 CLI 的本地服务端口。未安装 `agy` 时静默跳过；CLI 失败只记日志，不影响用量同步与退避，也不追补重试。网关只保存最新一份快照（`observed-quota.json`，与 `EVENT_LOG_FILE` 同目录，`OBSERVED_QUOTA_STATE_FILE` 可覆盖），45 分钟未更新标「历史快照」；快照不进 QuotaProbe、不参与路由与链序（窗口激活除外：5h 桶作为激活器的外部权威锚点，见下条）。`ANTIGRAVITY_CLI_BIN` 覆盖 CLI 路径（缺省 `~/.local/bin/agy`，launchd 的 PATH 里没有它），`ANTIGRAVITY_QUOTA_INTERVAL_SEC` 调整间隔（最小 300，缺省 900）。
+- **账号归属与换号**：快照带脱敏账号（取自本次查询专用的 CLI 日志，用后即删），看板卡片副标题显示。`~/.gemini/antigravity-cli/log` 出现与上次快照不同账号的登录时，下一轮采集立即重采，不等间隔；本机钥匙串条目修改时间变化（换号/重新登录）也会立即触发重采，只读属性、不读凭据。**macOS 上凭据分两份存放**：SSH 会话里的 `agy` 用文件存储（日志 `Using file-based token storage because SSH session detected`，`~/.gemini/antigravity-cli/antigravity-oauth-token`），本机会话（含 herdr 终端与 launchd 采集器）用系统钥匙串，两者互不同步。在 SSH 窗口里换号不会影响本机会话与额度快照。换号步骤：在**本机会话**里 `/logout` 后登录新账号（SSH 窗口如需使用，另行登录一次）；已在运行的 `agy` 需重启才读到新凭据；最后确认卡片上的账号已变更。
+- **SSH 换号告警（MG66）**：采集器每轮对比「SSH 会话日志里最新登录的账号」与「本机最近一次额度快照的账号」（均为脱敏值）——SSH 登录发生在本机快照之后且账号不一致时，写一条错误日志，并在配置了 `COLLECT_BARK_URL` 时推一次 Bark（`title: Antigravity 账号未同步`）。同一事件只推一次；Bark 失败不记去重、下一轮重试。`COLLECT_BARK_URL` 是 Bark 设备推送地址（形如 `https://<bark 服务>/<device key>`），含设备密钥，只写在 0600 的 collect.env 里；地址不进日志与错误信息，推送与日志只出现脱敏账号。
+- **按需采集（MG61）**：看板 Gemini 卡的时钟按钮 → 网关置位请求（内存态，TTL 10 分钟）→ 随下一轮心跳 ack 定向下发给推送该快照的设备 → 采集器当轮绕过 15 分钟门立即重跑 CLI 并推送（仅留 5s 同轮护栏）。认领 2 分钟内不重复置位（防连点）；新快照到达即兑现、按钮解除等待。心跳失败或旧网关无此字段时自然降级为常规 15 分钟节律。
+- **5h 窗口激活（2026-12）**：Gemini 额度窗口仅由真实用量开启；闲置时网关侧每轮向采集器下发到期激活回合，采集器用官方 `agy` 跑一条 print 模式最小请求（同 claude 委托真 CLI 的理由：窗口锚定必须产生真实用量，网关不持有凭据）。拉模式：采集器每轮（≈5 分钟）POST `/internal/activator/gemini/claim`，not-due 是常态；领取后执行并回报 `/internal/activator/gemini/result`。状态机（窗口锚点、失败退避、周额度抑制、引导激活）全部在网关 WindowActivator，与 claude sidecar 同构；采集器失联时 claim TTL（2 分钟）到期自动收扫为失败，不阻塞采集循环。需网关侧配置 `jobs.activate.geminiModel`（未配置 → 永不激活，claim 恒 not-due）。**模型 id 必须取自 Mac 上 `agy models` 的输出**（如 `gemini-4-hydrogen-low`，带档位后缀，CLI 专属命名——不是 models.dev 的裸 id，填错 CLI 会拒收退出 1、激活进入退避；schema 不校验 CLI 表，选错只能靠运行期暴露）。选型用官方定价页核对：gemini-4-hydrogen 是家族最低价（$1.5/$7.5），neon 是旗舰最贵（$3/$15）——激活烧的是订阅额度，选最便宜的低思考档（2026-12-01 曾凭直觉选错两次：先选不存在的 gemini-3.8-flash-low，后选最贵的 neon）；`ANTIGRAVITY_ACTIVATION=0` 关闭采集器侧执行。CLI 参数：`--log-file /dev/null` 不落会话，超时 `geminiCliTimeoutSec`（缺省 90s，含冷启动）+ exec 15s 余量。
 
 ## 写一个新来源
 

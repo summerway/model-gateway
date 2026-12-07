@@ -13,6 +13,7 @@ import { WindowActivator } from '../src/ops/jobs/window-activator.js';
 const CLAUDE = {
   id: 'claude', type: 'claude', displayName: 'Claude', credentialFile: '/creds.json', models: [],
 };
+const GLM = { id: 'glm-primary', driver: 'glm' };
 
 function claudeBody(resetMs) {
   return {
@@ -40,7 +41,7 @@ async function setup({ dueResetMs, clock } = {}) {
   });
   await probe.refresh('claude');
   const activator = new WindowActivator({
-    providers: [CLAUDE],
+    providers: [CLAUDE, GLM],
     jobs: { activate: { claudeModel: 'claude-haiku-5-5', delaySec: 60 } },
     quotaProbe: probe,
     events,
@@ -53,8 +54,8 @@ async function setup({ dueResetMs, clock } = {}) {
     quotaStore: { snapshot: () => ({}) },
     activatorStore: {
       snapshot: () => activator.snapshot(),
-      claim: () => activator.claimClaudeActivation(),
-      report: (claimId, outcome) => activator.reportClaudeResult(claimId, outcome),
+      claim: (...args) => activator.claim(...args),
+      report: (...args) => activator.report(...args),
     },
   });
   const srv = await startServer(handler);
@@ -93,11 +94,18 @@ test('claim|result 端点：领取 → 回报 → 事件入账；坏请求 4xx',
       body: JSON.stringify({ claimId: claim.claimId, ok: true, durationMs: 123 }),
     });
     assert.equal(resp.status, 200);
-    assert.equal((await resp.json()).recorded, true);
+    assert.deepEqual(await resp.json(), { ok: true, accepted: true, recorded: true });
     const acts = t.events.list({ type: 'activation' });
     assert.equal(acts.length, 1);
     assert.equal(acts[0].ok, true);
     assert.equal(acts[0].durationMs, 123);
+
+    resp = await fetch(t.url + '/internal/activator/claude/result', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ claimId: 'cl-unknown', ok: true }),
+    });
+    assert.equal(resp.status, 200);
+    assert.deepEqual(await resp.json(), { ok: false, accepted: false, recorded: false, reason: 'unknown claim' });
 
     // GET /internal/activator 快照含 claude runner 态
     resp = await fetch(t.url + '/internal/activator');
@@ -127,5 +135,24 @@ test('activatorStore 未接线 claim/report → 501（不崩）', async () => {
     assert.equal(resp.status, 501);
   } finally {
     srv.server.close();
+  }
+});
+
+test('generic activator rejects unknown/direct providers, wrong method and invalid claim bodies', async t => {
+  const { srv, url } = await setup({ clock: { t: 1_000_000 } });
+  t.after(() => srv.server.close());
+  for (const providerId of ['missing', GLM.id]) {
+    for (const [action, body] of [['claim', undefined], ['result', '{"claimId":"unused"}']]) {
+      const response = await fetch(`${url}/internal/activator/${providerId}/${action}`, { method: 'POST', body });
+      assert.equal(response.status, 404);
+      assert.deepEqual(await response.json(), { error: 'unknown or non-delegated provider' });
+    }
+  }
+  const path = `${url}/internal/activator/claude/claim`;
+  assert.equal((await fetch(path)).status, 405);
+  assert.equal((await fetch(path, { method: 'POST', body: ' '.repeat(32 * 1024 + 1) })).status, 413);
+  assert.equal((await fetch(`${url}/internal/activator/claude/result`, { method: 'POST', body: ' '.repeat(8 * 1024 + 1) })).status, 413);
+  for (const body of ['not json', '[]', 'null']) {
+    assert.equal((await fetch(path, { method: 'POST', body })).status, 400);
   }
 });

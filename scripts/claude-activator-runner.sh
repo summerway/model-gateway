@@ -10,7 +10,7 @@
 #  2. 「Claude 5h 窗口滚动、闲置零损失、无需激活」结论已被推翻：闲置只是
 #     推迟下一窗口开启，背靠背锚定才有最大吞吐（与 GLM 同理）。
 #
-# 工作方式：轮询网关 /internal/activator/claude/claim 领取到期激活回合 →
+# 工作方式：轮询网关 /internal/activator/$PROVIDER_ID/claim 领取到期激活回合 →
 # 本机真 CLI 跑一次最小 -p 请求 → 回报结果。状态机（窗口观测/去重/退避/
 # 锚定/事件/告警）全部在网关内，本脚本无状态、可随时重启。
 # 未到期时网关响应携带 dueAt（下一可领取时刻）→ 睡到点再领（封顶
@@ -21,10 +21,11 @@
 
 set -u
 GATEWAY_URL="${GATEWAY_URL:-http://model-gateway:8080}"
+PROVIDER_ID="${PROVIDER_ID:-claude}"
 POLL_SEC="${POLL_SEC:-20}"
 MAX_SLEEP="${MAX_SLEEP:-300}"
-CLAIM_URL="$GATEWAY_URL/internal/activator/claude/claim"
-RESULT_URL="$GATEWAY_URL/internal/activator/claude/result"
+CLAIM_URL="$GATEWAY_URL/internal/activator/$PROVIDER_ID/claim"
+RESULT_URL="$GATEWAY_URL/internal/activator/$PROVIDER_ID/result"
 WORKDIR="/tmp/claude-activator"
 mkdir -p "$WORKDIR"
 
@@ -70,7 +71,9 @@ while true; do
   fi
 
   claim_id="$(printf '%s' "$claim" | jq -r '.claimId')"
-  model="$(printf '%s' "$claim" | jq -r '.model')"
+  # .model // empty：model 为 null 时 jq -r '.model' 会输出字面 "null"（token-refresh
+  # 兜底回合可能不下发模型），// empty 让其为空串，下方据此省略 --model。
+  model="$(printf '%s' "$claim" | jq -r '.model // empty')"
   prompt="$(printf '%s' "$claim" | jq -r '.prompt')"
   timeout_sec="$(printf '%s' "$claim" | jq -r '.timeoutSec')"
   task="$(printf '%s' "$claim" | jq -r '.task // "activate"')"
@@ -84,8 +87,14 @@ while true; do
   # 真 Claude Code 客户端请求：-p 单轮、禁 MCP（轻量、无副作用）。共享
   # CLAUDE_CONFIG_DIR 由外部 claude 包装器注入；token 过期
   # 由 CLI 自行刷新（这正是「真客户端」的意义）。
+  # model 为空（token-refresh 兜底）时不带 --model：bash 3.2 + set -u 下空数组必须用
+  # ${arr[@]+...} 守卫展开（同上方 auth_headers）。
+  model_args=()
+  if [ -n "$model" ]; then
+    model_args=(--model "$model")
+  fi
   timeout "${timeout_sec}" claude -p "$prompt" \
-    --model "$model" \
+    ${model_args[@]+"${model_args[@]}"} \
     --max-turns 1 \
     --output-format text \
     --strict-mcp-config --mcp-config '{"mcpServers":{}}' \

@@ -8,12 +8,6 @@
 
 export const DEEPSEEK_BALANCE_PATH = '/user/balance';
 
-/** Is this an openai-compatible provider pointed at DeepSeek (probeable)? */
-export function isDeepseekProvider(p) {
-  return p?.type === 'openai' && typeof p.baseUrl === 'string'
-    && p.baseUrl.toLowerCase().includes('api.deepseek.com');
-}
-
 /** Balance endpoint origin derived from provider baseUrl. */
 export function deepseekBalanceBase(baseUrl) {
   try {

@@ -1,6 +1,6 @@
 // config.js — config directory loader + validation + env secret refs.
 // Layout (see config/config.example.yaml):
-//   providers[]: {id, type, baseUrl, apiKeyRef, models[], anthropicBaseUrl?}
+//   providers[]: {id, driver, baseUrl, apiKeyRef, models[], anthropicBaseUrl?}
 //   gateway:     {host, port, keys[]} — keys 条目为字符串或 {key, app, device?, note?}（per-app × 设备归因）
 //   jobs:        {probe{...}, activate{...}}
 //   notify:      {smtpUrl, from?, to?}
@@ -9,6 +9,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { parseYaml } from './yaml.js';
+import { getManifest, driverNames, hasDriver } from './providers/index.js';
 
 export class ConfigError extends Error {
   constructor(message) {
@@ -38,7 +39,28 @@ export function resolveRef(ref, env = process.env) {
   return ref; // literal — discouraged for keys, fine for model names etc.
 }
 
-const PROVIDER_TYPES = new Set(['openai', 'glm', 'anthropic', 'codex']);
+const LEGACY_SECTIONS = ['claude', 'embeddings', 'imageGeneration', 'codexResetForecast'];
+const LEGACY_ACTIVATION = ['model', 'codexModel', 'claudeModel', 'claudeCliTimeoutSec',
+  'claudeTokenRefreshMarginSec', 'geminiModel', 'geminiCliTimeoutSec'];
+const mapping = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const nonempty = value => typeof value === 'string' && Boolean(value.trim());
+
+function rejectLegacy(raw, source) {
+  const paths = LEGACY_SECTIONS.filter(key => Object.hasOwn(raw, key));
+  for (const key of LEGACY_ACTIVATION) {
+    if (Object.hasOwn(raw.jobs?.activate ?? {}, key)) paths.push(`jobs.activate.${key}`);
+  }
+  if (Array.isArray(raw.providers)) raw.providers.forEach((provider, index) => {
+    if (mapping(provider) && Object.hasOwn(provider, 'type')) paths.push(`providers[${index}].type`);
+  });
+  if (paths.length) throw new ConfigError(`${source}: legacy config keys (${paths.join(', ')}); run npm run config:migrate`);
+}
+
+function isChat(manifest) {
+  return manifest.role === 'routable' && manifest.capabilities.transport?.endpoints?.some(
+    endpoint => endpoint === 'chat' || endpoint === 'responses',
+  );
+}
 
 /** Display-only topology declarations; credentials and routing never come from this section. */
 function normalizeTopology(raw, { apps, providers }) {
@@ -115,16 +137,17 @@ function normalizeTopology(raw, { apps, providers }) {
  * visionRouting} objects → { ids, defs, routing } (modalities default ['text'];
  * routing: modelId → {strategy, target}，仅形状校验，交叉校验在 validateConfig 主流程).
  */
-function normalizeModels(rawModels, where, errors) {
-  if (!Array.isArray(rawModels) || rawModels.length === 0) {
-    errors.push(`${where}.models: required non-empty list`);
+function normalizeModels(rawModels, where, errors, required) {
+  if (!required && rawModels === undefined) rawModels = [];
+  if (!Array.isArray(rawModels) || (required && rawModels.length === 0)) {
+    errors.push(`${where}.models: ${required ? 'required non-empty list' : 'must be a list'}`);
     return null;
   }
   const ids = [];
   const defs = {};
   const routing = {};
   for (const m of rawModels) {
-    if (typeof m === 'string') {
+    if (nonempty(m)) {
       ids.push(m);
       defs[m] = ['text'];
     } else if (m && typeof m === 'object' && typeof m.id === 'string' && m.id) {
@@ -162,13 +185,14 @@ function normalizeModels(rawModels, where, errors) {
   return { ids, defs, routing };
 }
 
-function coerceJobNumbers(job, { intervalSec, cacheTtlSec, backoffStartSec, backoffMaxSec, timeoutSec }) {
+function coerceJobNumbers(job, { intervalSec, cacheTtlSec, backoffStartSec, backoffMaxSec, authBackoffSec, timeoutSec }) {
   const out = { ...job };
   for (const [key, def] of Object.entries({
     intervalSec,
     cacheTtlSec,
     backoffStartSec,
     backoffMaxSec,
+    authBackoffSec,
     timeoutSec,
   })) {
     if (out[key] === undefined || out[key] === null) out[key] = def;
@@ -179,10 +203,138 @@ function coerceJobNumbers(job, { intervalSec, cacheTtlSec, backoffStartSec, back
   return out;
 }
 
+const positive = value => Number.isFinite(value) && value > 0;
+const httpUrl = value => typeof value === 'string' && /^https?:\/\//.test(value);
+
+function providerBlock(parent, key, where, errors, fields, required = []) {
+  if (!Object.hasOwn(parent, key)) return undefined;
+  const value = parent[key];
+  if (!mapping(value)) {
+    errors.push(`${where}.${key}: must be a mapping`);
+    return undefined;
+  }
+  for (const [field, valid] of Object.entries(fields)) {
+    if ((Object.hasOwn(value, field) || required.includes(field)) && !valid(value[field])) {
+      errors.push(`${where}.${key}.${field}: ${required.includes(field) ? 'required' : 'invalid value'}`);
+    }
+  }
+  return { ...value };
+}
+
+function normalizeProvider(raw, manifest, norm, where, errors) {
+  const boolean = value => typeof value === 'boolean';
+  const positiveInt = value => Number.isInteger(value) && value > 0;
+  const enabled = raw.enabled ?? true;
+  const activation = providerBlock(raw, 'activation', where, errors, {
+    enabled: boolean, model: nonempty, fallbackModel: nonempty, cliTimeoutSec: positive,
+    tokenRefreshMarginSec: value => Number.isFinite(value) && value >= 0,
+  });
+  const observed = providerBlock(raw, 'observed', where, errors, { enabled: boolean });
+  const endpoints = providerBlock(raw, 'endpoints', where, errors, {});
+  if (endpoints) {
+    const images = providerBlock(endpoints, 'images', `${where}.endpoints`, errors, {
+      model: nonempty, size: nonempty, quality: nonempty, budgetPerDay: positiveInt,
+    }, ['model']);
+    const embeddings = providerBlock(endpoints, 'embeddings', `${where}.endpoints`, errors, {
+      defaultDimensions: positiveInt, batchSize: positiveInt,
+    });
+    if (images) endpoints.images = images;
+    if (embeddings) endpoints.embeddings = embeddings;
+    if (Object.hasOwn(endpoints, 'images') && raw.driver !== 'codex') errors.push(`${where}.endpoints.images: requires codex driver`);
+    if (Object.hasOwn(endpoints, 'embeddings') && raw.driver !== 'dashscope') errors.push(`${where}.endpoints.embeddings: requires dashscope driver`);
+  }
+  const addons = providerBlock(raw, 'addons', where, errors, {});
+  if (addons) {
+    const resetForecast = providerBlock(addons, 'resetForecast', `${where}.addons`, errors, {
+      enabled: boolean, url: httpUrl, intervalSec: positive, timeoutSec: positive,
+    });
+    if (resetForecast) addons.resetForecast = resetForecast;
+    if (Object.hasOwn(addons, 'resetForecast') && raw.driver !== 'codex') errors.push(`${where}.addons.resetForecast: requires codex driver`);
+  }
+  const quota = providerBlock(raw, 'quota', where, errors, {
+    balanceAccessKeyIdRef: nonempty, balanceAccessKeySecretRef: nonempty,
+  });
+  for (const [key, validate] of Object.entries({ desc: nonempty, region: nonempty, timeoutSec: positive })) {
+    if (raw[key] !== undefined && !validate(raw[key])) errors.push(`${where}.${key}: invalid value`);
+  }
+  return {
+    id: raw.id,
+    driver: raw.driver,
+    type: raw.driver === 'deepseek' ? 'openai' : raw.driver,
+    enabled,
+    role: manifest.role,
+    monitor: manifest.role === 'monitor',
+    displayName: raw.displayName ?? null,
+    badge: raw.badge ?? null,
+    ...(nonempty(raw.plan) ? { plan: raw.plan.trim() } : {}),
+    models: norm?.ids ?? [],
+    modelDefs: norm?.defs ?? {},
+    visionRouting: norm?.routing ?? {},
+    fallbackModelMap: raw.fallbackModelMap ?? {},
+    baseUrl: raw.baseUrl ?? null,
+    anthropicBaseUrl: typeof raw.anthropicBaseUrl === 'string' ? raw.anthropicBaseUrl.replace(/\/+$/, '') : null,
+    apiKeyRef: raw.apiKeyRef ?? null,
+    ...(raw.driver === 'codex' ? { originator: raw.originator ?? null } : {}),
+    ...Object.fromEntries(['desc', 'timeoutSec', 'credentialFile', 'sessionDir', 'region', 'workspaceIdRef']
+      .filter(key => Object.hasOwn(raw, key)).map(key => [key, raw[key]])),
+    ...(activation && { activation }),
+    ...(observed && { observed }),
+    ...(endpoints && { endpoints }),
+    ...(addons && { addons }),
+    ...(quota && { quota }),
+  };
+}
+
+function projectProviders(allProviders, errors) {
+  const enabled = allProviders.filter(provider => provider.enabled);
+  const singleton = (group, name) => {
+    if (group.length > 1) errors.push(`providers: at most one ${name} entry is supported`);
+    return group[0];
+  };
+  const oneDriver = driver => singleton(allProviders.filter(provider => provider.driver === driver), driver);
+  const claude = oneDriver('claude');
+  const gemini = oneDriver('gemini');
+  const dashscope = oneDriver('dashscope');
+  const codex = enabled.filter(provider => provider.driver === 'codex');
+  const imageOwner = singleton(codex.filter(provider => provider.endpoints?.images), 'enabled codex endpoints.images');
+  const forecastOwner = singleton(codex.filter(provider => provider.addons?.resetForecast), 'enabled codex addons.resetForecast');
+  const model = driver => enabled.find(provider => provider.driver === driver
+    && provider.activation?.enabled !== false && nonempty(provider.activation?.model))?.activation.model ?? null;
+  const claudeActivation = claude?.enabled ? claude.activation : undefined;
+  const geminiActivation = gemini?.enabled ? gemini.activation : undefined;
+  return {
+    claude: !claude?.enabled ? null : {
+      enabled: true, displayName: claude.displayName, badge: claude.badge, plan: claude.plan ?? null,
+      credentialFile: claude.credentialFile, sessionDir: claude.sessionDir, models: claude.models,
+    },
+    embeddings: !dashscope?.enabled ? null : {
+      type: 'dashscope', apiKeyRef: dashscope.apiKeyRef, workspaceIdRef: dashscope.workspaceIdRef,
+      region: dashscope.region ?? 'cn-beijing', models: dashscope.models,
+      defaultDimensions: dashscope.endpoints?.embeddings?.defaultDimensions ?? null,
+      ...(dashscope.endpoints?.embeddings?.batchSize === undefined ? {} : { batchSize: dashscope.endpoints.embeddings.batchSize }),
+      balanceAccessKeyIdRef: dashscope.quota?.balanceAccessKeyIdRef ?? null,
+      balanceAccessKeySecretRef: dashscope.quota?.balanceAccessKeySecretRef ?? null,
+    },
+    imageGeneration: imageOwner ? { ...imageOwner.endpoints.images, provider: imageOwner.id } : null,
+    codexResetForecast: forecastOwner ? { enabled: true, ...forecastOwner.addons.resetForecast } : null,
+    activation: {
+      model: model('glm'),
+      codexModel: model('codex'),
+      claudeModel: claudeActivation?.enabled === false ? null : claudeActivation?.model ?? null,
+      geminiModel: geminiActivation?.enabled === false ? null : geminiActivation?.model ?? null,
+      claudeCliTimeoutSec: claudeActivation?.cliTimeoutSec ?? 180,
+      geminiCliTimeoutSec: geminiActivation?.cliTimeoutSec ?? 90,
+      claudeTokenRefreshMarginSec: claudeActivation?.tokenRefreshMarginSec ?? 900,
+    },
+  };
+}
+
 export function validateConfig(raw, { source = 'config' } = {}) {
-  if (!raw || typeof raw !== 'object') throw new ConfigError(`${source}: root must be a mapping`);
+  if (!mapping(raw)) throw new ConfigError(`${source}: root must be a mapping`);
+  rejectLegacy(raw, source);
   const errors = [];
-  const normalizedModels = new Map(); // provider idx → {ids, defs}
+  const routingModels = new Map();
+  const allProviders = [];
   const providers = raw.providers ?? [];
   if (!Array.isArray(providers) || providers.length === 0) {
     errors.push('providers: at least one provider required');
@@ -190,18 +342,28 @@ export function validateConfig(raw, { source = 'config' } = {}) {
     const ids = new Set();
     providers.forEach((p, idx) => {
       const where = `providers[${idx}]`;
-      if (!p || typeof p !== 'object') return errors.push(`${where}: must be a mapping`);
+      if (!mapping(p)) return errors.push(`${where}: must be a mapping`);
       if (!p.id || typeof p.id !== 'string') errors.push(`${where}.id: required string`);
       else if (ids.has(p.id)) errors.push(`${where}.id: duplicate id "${p.id}"`);
       else ids.add(p.id);
-      if (!PROVIDER_TYPES.has(p.type)) errors.push(`${where}.type: must be one of ${[...PROVIDER_TYPES].join('/')}`);
+      if (!hasDriver(p.driver)) return errors.push(`${where}.driver: must be one of ${driverNames().join('/')}`);
+      const manifest = getManifest(p.driver);
+      const enabled = p.enabled ?? true;
+      if (p.enabled !== undefined && typeof p.enabled !== 'boolean') errors.push(`${where}.enabled: must be boolean`);
+      const required = new Set(manifest.configSchema.required);
+      if (p.driver === 'claude') for (const key of ['credentialFile', 'sessionDir']) required.add(key);
+      for (const key of ['apiKeyRef', 'workspaceIdRef', 'credentialFile', 'sessionDir']) {
+        if (enabled && required.has(key) && !nonempty(p[key])) errors.push(`${where}.${key}: required non-empty string when enabled`);
+        else if (p[key] != null && !nonempty(p[key])) errors.push(`${where}.${key}: optional non-empty string`);
+      }
+      if (p.plan !== undefined && !nonempty(p.plan)) errors.push(`${where}.plan: optional non-empty string`);
       if (p.displayName !== undefined && p.displayName !== null && typeof p.displayName !== 'string') {
         errors.push(`${where}.displayName: optional string (dashboard 展示名；缺省用 id)`);
       }
       if (p.badge !== undefined && p.badge !== null && typeof p.badge !== 'string') {
         errors.push(`${where}.badge: optional string (dashboard 套餐标签，如 "Coding Plan · Max")`);
       }
-      if (p.type === 'codex') {
+      if (p.driver === 'codex') {
         // codex: OAuth 凭据在 secrets 目录，不经 baseUrl/apiKeyRef；baseUrl 可选覆盖 backend
         if (p.baseUrl !== undefined && p.baseUrl !== null &&
             (typeof p.baseUrl !== 'string' || !/^https?:\/\//.test(p.baseUrl))) {
@@ -211,11 +373,13 @@ export function validateConfig(raw, { source = 'config' } = {}) {
         if (p.originator !== undefined && p.originator !== null && typeof p.originator !== 'string') {
           errors.push(`${where}.originator: optional string (upstream telemetry label, e.g. "pi")`);
         }
-      } else {
-        if (!p.baseUrl || typeof p.baseUrl !== 'string' || !/^https?:\/\//.test(p.baseUrl)) {
+      } else if (required.has('baseUrl')) {
+        if ((enabled || p.baseUrl != null) && (typeof p.baseUrl !== 'string' || !/^https?:\/\//.test(p.baseUrl))) {
           errors.push(`${where}.baseUrl: required http(s) URL`);
         }
-        if (!p.baseUrl.endsWith('/chat/completions')) return errors.push(`${where}: baseUrl must end with /chat/completions`);
+        if (typeof p.baseUrl === 'string' && !p.baseUrl.endsWith('/chat/completions')) {
+          errors.push(`${where}: baseUrl must end with /chat/completions`);
+        }
         // anthropicBaseUrl：可选，上游原生 Anthropic Messages 端点根（如智谱
         // https://open.bigmodel.cn/api/anthropic）；声明后 /v1/messages 原样透传（含流式/工具）
         if (p.anthropicBaseUrl !== undefined && p.anthropicBaseUrl !== null &&
@@ -224,8 +388,9 @@ export function validateConfig(raw, { source = 'config' } = {}) {
           errors.push(`${where}.anthropicBaseUrl: optional http(s) base URL (without /v1/messages)`);
         }
       }
-      const norm = normalizeModels(p.models, where, errors);
-      if (norm) normalizedModels.set(idx, norm);
+      const norm = normalizeModels(p.models, where, errors, enabled && required.has('models'));
+      if (norm && enabled && isChat(manifest)) routingModels.set(idx, norm);
+      allProviders.push(normalizeProvider(p, manifest, norm, where, errors));
       if (p.fallbackModelMap !== undefined) {
         // codex 同样支持（生产止血：gpt-6-sol→gpt-6-luna 这类账号拒收改写）；
         // source 允许是本 provider 已有模型（legacy 别名自映射：目录保留旧名、
@@ -241,76 +406,18 @@ export function validateConfig(raw, { source = 'config' } = {}) {
     });
   }
 
-  for (const [idx, p] of (Array.isArray(providers) ? providers : []).entries()) {
+  for (const idx of routingModels.keys()) {
+    const p = providers[idx];
     if (p?.fallbackModelMap && typeof p.fallbackModelMap === 'object' && !Array.isArray(p.fallbackModelMap)) {
       for (const source of Object.keys(p.fallbackModelMap)) {
-        if (!providers.some((owner) => Array.isArray(owner?.models) &&
-            owner.models.some((m) => (typeof m === 'string' ? m : m?.id) === source))) {
+        if (![...routingModels.values()].some(owner => owner.ids.includes(source))) {
           errors.push(`providers[${idx}].fallbackModelMap[${source}]: source model is not advertised by any provider`);
         }
       }
     }
   }
 
-  // imageGeneration（可选）：图像生成路由声明 — provider 必须存在且 type:codex
-  //（图像生成走 ChatGPT 订阅 OAuth 链；config 未配则 /v1/images/generations 返回 404）
-  let imageGeneration = null;
-  if (raw.imageGeneration !== undefined && raw.imageGeneration !== null) {
-    const ig = raw.imageGeneration;
-    if (!ig || typeof ig !== 'object' || Array.isArray(ig)) {
-      errors.push('imageGeneration: must be a mapping { provider, model }');
-    } else {
-      const owner = providers.find((p) => p?.id === ig.provider);
-      if (!owner) errors.push(`imageGeneration.provider: "${ig.provider}" is not declared by any provider`);
-      else if (owner.type !== 'codex') errors.push(`imageGeneration.provider: "${ig.provider}" must be type codex`);
-      if (!ig.model || typeof ig.model !== 'string') {
-        errors.push('imageGeneration.model: required string (e.g. "gpt-image-2")');
-      } else {
-        imageGeneration = { provider: ig.provider, model: ig.model };
-      }
-    }
-  }
-
-  // embeddings（可选）：/v1/embeddings 路由声明 — 目前仅 dashscope（阿里百炼）。
-  // 独立于 providers 链（无 fallback 链、无额度探测）；config 未配则路由返回 404。
-  let embeddings = null;
-  if (raw.embeddings !== undefined && raw.embeddings !== null) {
-    const em = raw.embeddings;
-    if (!em || typeof em !== 'object' || Array.isArray(em)) {
-      errors.push('embeddings: must be a mapping { type, apiKeyRef, workspaceIdRef, models }');
-    } else {
-      const before = errors.length;
-      if (em.type !== 'dashscope') errors.push('embeddings.type: only "dashscope" is supported');
-      if (typeof em.apiKeyRef !== 'string' || !em.apiKeyRef) errors.push('embeddings.apiKeyRef: required (e.g. env:DASHSCOPE_API_KEY)');
-      if (typeof em.workspaceIdRef !== 'string' || !em.workspaceIdRef) errors.push('embeddings.workspaceIdRef: required (e.g. env:DASHSCOPE_WORKSPACE_ID)');
-      if (!Array.isArray(em.models) || em.models.length === 0 || !em.models.every((m) => typeof m === 'string' && m)) {
-        errors.push('embeddings.models: required non-empty list of model ids');
-      }
-      if (em.defaultDimensions !== undefined && !(Number.isInteger(em.defaultDimensions) && em.defaultDimensions > 0)) {
-        errors.push('embeddings.defaultDimensions: must be a positive integer');
-      }
-      // 余额探测凭据（可选）：阿里云 BSS 只读 RAM 子账号 AK —— 配齐才探测百炼
-      // 「API 按量付费」可用余额；缺失时展示位维持静态声明（无余额区块）。
-      // ⚠ 与其他 ref 同法：值必须是 "env:VAR" 引用，绝不落真实凭据
-      for (const k of ['balanceAccessKeyIdRef', 'balanceAccessKeySecretRef']) {
-        if (em[k] !== undefined && em[k] !== null && (typeof em[k] !== 'string' || !em[k])) {
-          errors.push(`embeddings.${k}: optional non-empty ref string (e.g. env:ALIBABA_CLOUD_ACCESS_KEY_ID)`);
-        }
-      }
-      if (errors.length === before) {
-        embeddings = {
-          type: em.type,
-          apiKeyRef: em.apiKeyRef,
-          workspaceIdRef: em.workspaceIdRef,
-          region: typeof em.region === 'string' && em.region ? em.region : 'cn-beijing',
-          models: [...em.models],
-          defaultDimensions: em.defaultDimensions ?? null,
-          balanceAccessKeyIdRef: em.balanceAccessKeyIdRef ?? null,
-          balanceAccessKeySecretRef: em.balanceAccessKeySecretRef ?? null,
-        };
-      }
-    }
-  }
+  const { activation, ...projections } = projectProviders(allProviders, errors);
 
   // visionRouting 交叉校验（v1 reroute）：target 必须由某 provider 声明且其所有
   // owner 均声明 image 模态；配了 visionRouting 的模型自己不得声明 image（仅
@@ -318,14 +425,14 @@ export function validateConfig(raw, { source = 'config' } = {}) {
   //（运行时 findVisionRouting 取第一个声明，此处校验保证无歧义）。
   {
     const ownersOf = new Map(); // modelId → [{idx, norm}]（所有声明方）
-    for (const [idx, norm] of normalizedModels) {
+    for (const [idx, norm] of routingModels) {
       for (const mid of norm.ids) {
         if (!ownersOf.has(mid)) ownersOf.set(mid, []);
         ownersOf.get(mid).push({ idx, norm });
       }
     }
     const seenRules = new Map(); // modelId → 首个声明
-    for (const [idx, norm] of normalizedModels) {
+    for (const [idx, norm] of routingModels) {
       for (const [mid, rule] of Object.entries(norm.routing)) {
         const where = `providers[${idx}].models[${mid}].visionRouting`;
         const prev = seenRules.get(mid);
@@ -363,7 +470,7 @@ export function validateConfig(raw, { source = 'config' } = {}) {
   // 本就应一致；visionRouting 已有同样纪律）。
   {
     const defsSeen = new Map(); // modelId → 首个声明的 modalities
-    for (const [idx, norm] of normalizedModels) {
+    for (const [idx, norm] of routingModels) {
       for (const mid of norm.ids) {
         const def = norm.defs[mid] ?? ['text'];
         const prev = defsSeen.get(mid);
@@ -377,11 +484,7 @@ export function validateConfig(raw, { source = 'config' } = {}) {
 
   // modelMeta（可选）：按公开模型 id 的目录元数据本地覆盖 —— /v1/models 富化用
   // （models.dev 基线，此处覆盖优先；x_pi 为客户端（如 pi 扩展）透传白名单块）。
-  const knownIds = new Set();
-  for (const norm of normalizedModels.values()) for (const mid of norm.ids) knownIds.add(mid);
-  for (const mid of (Array.isArray(raw.claude?.models) ? raw.claude.models : [])) {
-    if (typeof mid === 'string' && mid) knownIds.add(mid);
-  }
+  const knownIds = new Set(allProviders.flatMap(provider => provider.models));
   const modelMeta = normalizeModelMeta(raw.modelMeta, { knownIds, errors });
 
   const gateway = raw.gateway ?? {};
@@ -474,54 +577,6 @@ export function validateConfig(raw, { source = 'config' } = {}) {
     }
   }
 
-  // claude 订阅监控（可选，只读）：Claude 消费级订阅（Pro/Max）的额度探测 +
-  // 5h 窗口激活 + Claude Code 会话用量同步。不进路由 catalog —— claude 模型
-  // 不可经 /v1/chat/completions 寻址。credentialFile/sessionDir 为容器内路径
-  // （compose 只读挂载）；网关永不刷新 token（由 Claude Code CLI 在别处轮换）。
-  let claude = null;
-  if (raw.claude !== undefined && raw.claude !== null) {
-    const c = raw.claude;
-    if (!c || typeof c !== 'object' || Array.isArray(c)) {
-      errors.push('claude: must be a mapping { enabled, credentialFile, sessionDir, displayName?, badge? }');
-    } else {
-      const enabled = c.enabled ?? true;
-      if (typeof enabled !== 'boolean') {
-        errors.push('claude.enabled: must be boolean');
-      } else if (enabled) {
-        if (typeof c.credentialFile !== 'string' || !c.credentialFile) {
-          errors.push('claude.credentialFile: required non-empty string when enabled (Claude Code .credentials.json, read-only mount)');
-        }
-        if (typeof c.sessionDir !== 'string' || !c.sessionDir) {
-          errors.push('claude.sessionDir: required non-empty string when enabled (Claude Code projects dir for usage sync)');
-        }
-      }
-      for (const k of ['displayName', 'badge']) {
-        if (c[k] !== undefined && c[k] !== null && typeof c[k] !== 'string') {
-          errors.push(`claude.${k}: optional string`);
-        }
-      }
-      // 展示位模型（display-only）：/v1/models 露出 + dashboard 卡片展开，不进路由链
-      if (c.models !== undefined && c.models !== null) {
-        if (!Array.isArray(c.models) || c.models.length === 0 ||
-            c.models.some((m) => typeof m !== 'string' || !m)) {
-          errors.push('claude.models: optional non-empty array of model id strings (display-only, not routed)');
-        }
-      }
-      if (enabled === true && typeof c.credentialFile === 'string' && c.credentialFile &&
-          typeof c.sessionDir === 'string' && c.sessionDir) {
-        claude = {
-          enabled: true,
-          credentialFile: c.credentialFile,
-          sessionDir: c.sessionDir,
-          displayName: typeof c.displayName === 'string' ? c.displayName : null,
-          badge: typeof c.badge === 'string' ? c.badge : null,
-          // 展示位模型经 /v1/models 露出；normalize 保证总是数组（路由层免判空）
-          models: Array.isArray(c.models) ? c.models : [],
-        };
-      }
-    }
-  }
-
   if (errors.length > 0) {
     const err = new ConfigError(`${source}: invalid config — ${errors.join('; ')}`);
     err.errors = errors;
@@ -529,32 +584,19 @@ export function validateConfig(raw, { source = 'config' } = {}) {
   }
 
   const probe = coerceJobNumbers(raw.jobs?.probe ?? {}, {
-    intervalSec: 300,
-    cacheTtlSec: 300,
+    intervalSec: 180,
+    cacheTtlSec: 180,
     backoffStartSec: 60,
-    backoffMaxSec: 3600,
+    backoffMaxSec: 300,
+    authBackoffSec: 900,
     timeoutSec: 15,
   });
   const activate = {
     enabled: raw.jobs?.activate?.enabled ?? true,
-    model: raw.jobs?.activate?.model ?? null,
-    // codex(ChatGPT) 激活用模型：未配置 → null（activator 跳过 codex）。
-    // 2026-09-25 修复：此前归一化白名单漏掉该字段，config.yaml 里的 codexModel
-    // 被静默丢弃 → codex 5h 窗口激活从未运行（GLM 正常，事件零记录）。
-    codexModel: raw.jobs?.activate?.codexModel ?? null,
-    // claude(Claude 消费级订阅) 激活用模型：未配置 → null（activator 跳过 claude）。
-    // 2026-09-25 codexModel 白名单丢键事故的同型预防：加激活模型键必须同步本
-    // 归一化白名单 + window-activator DEFAULTS，否则 config.yaml 静默丢弃。
-    claudeModel: raw.jobs?.activate?.claudeModel ?? null,
+    ...activation,
     // claude 激活执行方式：host-cli = 委托真 Claude Code CLI 执行器（唯一形态；
     // 2026-10-14 实测订阅 OAuth /v1/messages 客户端指纹门控，进程内直发 429）
     claudeRunner: raw.jobs?.activate?.claudeRunner ?? 'host-cli',
-    // 真 CLI 执行器超时（冷启动含插件装载；领取回合 TTL = 本值 + 30s）
-    claudeCliTimeoutSec: num(raw.jobs?.activate?.claudeCliTimeoutSec, 180),
-    // token-refresh 哨兵提前量（秒）：凭据 expiresAt 距今 <= 本值时发放
-    // token-refresh 回合（真 CLI 启动即轮换 OAuth token；8h TTL × CLI 惰性
-    // 刷新 → 不补则每 ~10h 有 ~2h40m 的 401 空窗）。0 = 关闭主动哨兵。
-    claudeTokenRefreshMarginSec: num(raw.jobs?.activate?.claudeTokenRefreshMarginSec, 900),
     // 订阅级额度（周/月上限）用完 → 跳过 5h 窗口激活（不发请求、不告警）
     skipWhenExhausted: raw.jobs?.activate?.skipWhenExhausted ?? true,
     delaySec: num(raw.jobs?.activate?.delaySec, 60),
@@ -574,38 +616,8 @@ export function validateConfig(raw, { source = 'config' } = {}) {
   if (typeof activate.skipWhenExhausted !== 'boolean') {
     throw new ConfigError('jobs.activate.skipWhenExhausted: must be boolean');
   }
-  if (activate.codexModel !== null && typeof activate.codexModel !== 'string') {
-    throw new ConfigError('jobs.activate.codexModel: optional string (codex/ChatGPT 激活用模型)');
-  }
-  if (activate.claudeModel !== null && typeof activate.claudeModel !== 'string') {
-    throw new ConfigError('jobs.activate.claudeModel: optional string (claude 订阅 5h 窗口激活用模型)');
-  }
   if (activate.claudeRunner !== 'host-cli') {
     throw new ConfigError("jobs.activate.claudeRunner: only 'host-cli' is supported (direct in-process requests are fingerprint-gated 429)");
-  }
-  if (!Number.isFinite(activate.claudeCliTimeoutSec) || activate.claudeCliTimeoutSec <= 0) {
-    throw new ConfigError('jobs.activate.claudeCliTimeoutSec: must be a positive number');
-  }
-  if (!Number.isFinite(activate.claudeTokenRefreshMarginSec) || activate.claudeTokenRefreshMarginSec < 0) {
-    throw new ConfigError('jobs.activate.claudeTokenRefreshMarginSec: must be a number >= 0 (seconds)');
-  }
-  if (activate.enabled && !activate.model) {
-    throw new ConfigError('jobs.activate.model: required when activation enabled');
-  }
-
-  // codex 全局重置预测（codex-reset.com，纯展示）：dashboard codex 卡片
-  // 展示 24h/48h 重置概率并外链原站；不参与路由/激活决策。
-  const forecastRaw = raw.codexResetForecast ?? {};
-  if (typeof forecastRaw !== 'object' || Array.isArray(forecastRaw)) {
-    throw new ConfigError('codexResetForecast: optional mapping { enabled, url, intervalSec }');
-  }
-  const codexResetForecast = {
-    enabled: forecastRaw.enabled ?? true,
-    ...(typeof forecastRaw.url === 'string' && forecastRaw.url ? { url: forecastRaw.url } : {}),
-    ...(Number.isFinite(forecastRaw.intervalSec) ? { intervalSec: forecastRaw.intervalSec } : {}),
-  };
-  if (typeof codexResetForecast.enabled !== 'boolean') {
-    throw new ConfigError('codexResetForecast.enabled: must be boolean');
   }
 
   const modelGuard = {
@@ -633,7 +645,7 @@ export function validateConfig(raw, { source = 'config' } = {}) {
     dashboard.accessKeyRef = raw.dashboard.accessKeyRef;
   }
   if (raw.dashboard?.public !== undefined) {
-    if (typeof raw.dashboard.public !== 'boolean') throw new ConfigError('dashboard.public: expected boolean');
+    if (typeof raw.dashboard.public !== 'boolean' && raw.dashboard.public !== 'private') throw new ConfigError('dashboard.public: expected boolean or "private"');
     dashboard.public = raw.dashboard.public;
   }
   // Mac 采集器推送的订阅用量接收端（Codex + Claude Code）；codexUsage 为旧名，两者同义
@@ -660,7 +672,7 @@ export function validateConfig(raw, { source = 'config' } = {}) {
   if (typeof observedUsage.enabled !== 'boolean' || (observedUsage.enabled && !observedUsage.apiKeyRef && !observedUsage.devices?.length)) throw new ConfigError('observedUsage: enabled requires apiKeyRef: env:VARIABLE or devices');
   const codexUsage = observedUsage;
   // Agent 端点映射来源：skills 仓 distribution.json（只读挂载）；缺省 = 不读取，页面全部归为业务应用
-  const agentEndpoints = { file: raw.agentEndpoints?.file ?? null, intervalSec: raw.agentEndpoints?.intervalSec ?? 600 };
+  const agentEndpoints = { file: raw.agentEndpoints?.file ?? null, intervalSec: raw.agentEndpoints?.intervalSec ?? 60 };
   if (agentEndpoints.file !== null && (typeof agentEndpoints.file !== 'string' || !agentEndpoints.file)) throw new ConfigError('agentEndpoints.file: expected a file path');
   if (!Number.isInteger(agentEndpoints.intervalSec) || agentEndpoints.intervalSec < 30) throw new ConfigError('agentEndpoints.intervalSec: integer >= 30');
   const modelInbox = { publicUrl: raw.modelInbox?.publicUrl ?? null };
@@ -668,9 +680,10 @@ export function validateConfig(raw, { source = 'config' } = {}) {
     let url; try { url = new URL(modelInbox.publicUrl); } catch { throw new ConfigError('modelInbox.publicUrl: expected http(s) URL'); }
     if (!['http:','https:'].includes(url.protocol) || url.username || url.password) throw new ConfigError('modelInbox.publicUrl: expected http(s) URL without credentials');
   }
-  const topologyProviders = new Set(providers.map((p) => p.id));
-  if (claude?.enabled || observedUsage.enabled) topologyProviders.add('claude');
-  if (observedUsage.enabled || providers.some((p) => p.type === 'codex')) topologyProviders.add('codex-local');
+  const topologyProviders = new Set(allProviders.map(provider => provider.id));
+  if (observedUsage.enabled) topologyProviders.add('claude');
+  if (observedUsage.enabled || allProviders.some(provider => provider.driver === 'codex' && provider.enabled)) topologyProviders.add('codex-local');
+  if (observedUsage.enabled) topologyProviders.add('gemini'); // Antigravity CLI 订阅直连位
   const topology = normalizeTopology(raw.topology, { apps: new Set(keys.map((k) => k.app)), providers: topologyProviders });
   return {
     source,
@@ -683,37 +696,9 @@ export function validateConfig(raw, { source = 'config' } = {}) {
       circuit,
       imageByteBudgetMb,
     },
-    providers: providers.map((p, idx) => {
-      const norm = normalizedModels.get(idx) ?? { ids: [...(p.models ?? [])].filter((m) => typeof m === 'string'), defs: {}, routing: {} };
-      const base = {
-        id: p.id,
-        displayName: typeof p.displayName === 'string' ? p.displayName : null,
-        badge: typeof p.badge === 'string' ? p.badge : null,
-        models: norm.ids,
-        modelDefs: norm.defs,
-        visionRouting: norm.routing,
-        fallbackModelMap: p.fallbackModelMap ?? {},
-      };
-      return p.type === 'codex'
-        ? {
-            ...base,
-            type: p.type,
-            baseUrl: p.baseUrl ?? null, // backend base override (optional; default chatgpt.com)
-            originator: p.originator ?? null, // upstream telemetry label (e.g. "pi"; null → client default)
-            apiKeyRef: null,
-          }
-        : {
-            ...base,
-            type: p.type,
-            baseUrl: p.baseUrl,
-            anthropicBaseUrl: typeof p.anthropicBaseUrl === 'string' ? p.anthropicBaseUrl.replace(/\/+$/, '') : null,
-            apiKeyRef: p.apiKeyRef ?? null,
-          };
-    }),
-    imageGeneration,
-    embeddings,
-    claude,
-    codexResetForecast,
+    allProviders,
+    providers: allProviders.filter(provider => provider.enabled && isChat(getManifest(provider.driver))),
+    ...projections,
     observedUsage,
     dashboard,
     codexUsage,
@@ -769,7 +754,7 @@ function normalizeModelMeta(raw, { knownIds, errors }) {
       continue;
     }
     if (!knownIds.has(mid)) {
-      errors.push(`${where}: model "${mid}" is not declared by any provider (or claude.models)`);
+      errors.push(`${where}: model "${mid}" is not declared by any provider`);
       continue;
     }
     const entry = {};

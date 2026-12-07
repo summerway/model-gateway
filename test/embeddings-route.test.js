@@ -78,12 +78,12 @@ function fakeUpstream({ native = 'ok', compat = 'ok' } = {}) {
 // ── config 声明校验 ────────────────────────────────────────────────
 
 const JOBS_OFF = { probe: { enabled: false }, activate: { enabled: false }, modelGuard: { enabled: false } };
-const PROVIDERS = [{ id: 'glm', type: 'glm', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:X', models: ['glm-5.3'] }];
+const PROVIDERS = [{ id: 'glm', driver: 'glm', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:X', models: ['glm-5.3'] }];
+const DASHSCOPE = (fields = {}) => ({ id: 'dashscope', driver: 'dashscope', apiKeyRef: 'env:A', workspaceIdRef: 'env:W', models: ['text-embedding-v4'], ...fields });
 
 test('config: embeddings 合法声明被归一化（region 缺省 cn-beijing）', () => {
   const c = validateConfig({
-    gateway: { keys: ['k'] }, jobs: JOBS_OFF, providers: PROVIDERS,
-    embeddings: { type: 'dashscope', apiKeyRef: 'env:A', workspaceIdRef: 'env:W', models: ['text-embedding-v4'] },
+    gateway: { keys: ['k'] }, jobs: JOBS_OFF, providers: [...PROVIDERS, DASHSCOPE()],
   });
   assert.deepEqual(c.embeddings, {
     type: 'dashscope', apiKeyRef: 'env:A', workspaceIdRef: 'env:W', region: 'cn-beijing',
@@ -94,21 +94,17 @@ test('config: embeddings 合法声明被归一化（region 缺省 cn-beijing）'
 
 test('config: balance ref 可选声明被透传（非字符串被拒）', () => {
   const c = validateConfig({
-    gateway: { keys: ['k'] }, jobs: JOBS_OFF, providers: PROVIDERS,
-    embeddings: {
-      type: 'dashscope', apiKeyRef: 'env:A', workspaceIdRef: 'env:W', models: ['text-embedding-v4'],
-      balanceAccessKeyIdRef: 'env:BSS_ID', balanceAccessKeySecretRef: 'env:BSS_SEC',
-    },
+    gateway: { keys: ['k'] }, jobs: JOBS_OFF, providers: [...PROVIDERS, DASHSCOPE({
+      quota: { balanceAccessKeyIdRef: 'env:BSS_ID', balanceAccessKeySecretRef: 'env:BSS_SEC' },
+    })],
   });
   assert.equal(c.embeddings.balanceAccessKeyIdRef, 'env:BSS_ID');
   assert.equal(c.embeddings.balanceAccessKeySecretRef, 'env:BSS_SEC');
   assert.throws(() => validateConfig({
-    gateway: { keys: ['k'] }, jobs: JOBS_OFF, providers: PROVIDERS,
-    embeddings: {
-      type: 'dashscope', apiKeyRef: 'env:A', workspaceIdRef: 'env:W', models: ['text-embedding-v4'],
-      balanceAccessKeyIdRef: 123,
-    },
-  }), /embeddings\.balanceAccessKeyIdRef/);
+    gateway: { keys: ['k'] }, jobs: JOBS_OFF, providers: [...PROVIDERS, DASHSCOPE({
+      quota: { balanceAccessKeyIdRef: 123 },
+    })],
+  }), /balanceAccessKeyIdRef/);
 });
 
 test('config: 未声明 embeddings → null', () => {
@@ -116,11 +112,16 @@ test('config: 未声明 embeddings → null', () => {
   assert.equal(c.embeddings, null);
 });
 
-test('config: 非 dashscope / 缺 ref / 空 models 被拒', () => {
+test('config: 非 dashscope driver / 缺 ref / 空 models 被拒', () => {
   assert.throws(() => validateConfig({
-    gateway: { keys: ['k'] }, jobs: JOBS_OFF, providers: PROVIDERS,
-    embeddings: { type: 'openai', models: [] },
-  }), /embeddings\.type.*embeddings\.apiKeyRef|embeddings\.type/s);
+    gateway: { keys: ['k'] }, jobs: JOBS_OFF, providers: [...PROVIDERS, DASHSCOPE({ apiKeyRef: undefined, workspaceIdRef: undefined, models: [] })],
+  }), /apiKeyRef.*models: required non-empty list|models: required non-empty list.*apiKeyRef/s);
+  assert.throws(() => validateConfig({
+    gateway: { keys: ['k'] }, jobs: JOBS_OFF, providers: [...PROVIDERS, {
+      id: 'notdash', driver: 'glm', baseUrl: 'https://x/v1/chat/completions', apiKeyRef: 'env:A', models: ['m'],
+      endpoints: { embeddings: { defaultDimensions: 4 } },
+    }],
+  }), /endpoints\.embeddings: requires dashscope driver/);
 });
 
 // ── 路由行为 ────────────────────────────────────────────────────────
